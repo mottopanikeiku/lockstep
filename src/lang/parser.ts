@@ -31,7 +31,7 @@ const ASSIGN_OPS: Record<string, true> = {
 const SCALAR_TYPES: Record<string, true> = { int: true, float: true, bool: true };
 
 const UNSUPPORTED_TYPES: Record<string, string> = {
-  unsigned: 'unsigned types are not supported; use int',
+  unsigned: 'unsigned declarations and casts are not supported; use int for signed storage',
   double: 'double is not supported; use float',
   long: 'long is not supported; use int',
   short: 'short is not supported; use int',
@@ -407,20 +407,26 @@ export class Parser {
         return { k: 'incdec', op: t.text, prefix: true, e: this.parseUnary(), loc };
       }
       if (t.text === '*') throw new CompileError('pointer dereference is not supported; use a[i]', t);
-      if (t.text === '(' && this.peek().kind === 'ident' && this.isTypeWord(this.peek().text)) {
+      if (t.text === '(' && this.startsCast()) {
         this.next();
         this.accept('const');
         const to = this.parseType();
-        if (this.is('*')) throw new CompileError('pointer casts are not supported', this.tok);
-        this.expect(')', 'to close the cast');
+        this.next(); // ')'
         return { k: 'cast', to, e: this.parseUnary(), loc };
       }
     }
     return this.parsePostfix();
   }
 
-  private isTypeWord(text: string): boolean {
-    return Object.hasOwn(SCALAR_TYPES, text) || text === 'const' || Object.hasOwn(UNSUPPORTED_TYPES, text);
+  /** `(int)x` is a cast, but `(int(x) - 1)` groups an ordinary expression. */
+  private startsCast(): boolean {
+    const i = this.peek().text === 'const' ? 2 : 1;
+    const type = this.peek(i);
+    if (Object.hasOwn(UNSUPPORTED_TYPES, type.text)) throw new CompileError(UNSUPPORTED_TYPES[type.text], type);
+    if (!Object.hasOwn(SCALAR_TYPES, type.text)) return false;
+    const close = this.peek(i + 1);
+    if (close.text === '*') throw new CompileError('pointer casts are not supported', close);
+    return close.text === ')';
   }
 
   private parsePostfix(): Expr {
@@ -463,7 +469,7 @@ export class Parser {
     const loc = this.loc(t);
     if (t.kind === 'int') {
       this.next();
-      return { k: 'num', value: t.value, float: false, loc };
+      return { k: 'num', value: t.value, float: false, unsigned: t.unsigned, loc };
     }
     if (t.kind === 'float') {
       this.next();

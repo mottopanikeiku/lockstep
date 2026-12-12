@@ -15,22 +15,63 @@ export interface Progress {
   theme?: 'light' | 'dark';
 }
 
-export function loadProgress(storage: Pick<Storage, 'getItem'> = localStorage): Progress {
+/** Salvage valid drafts independently of damaged scores or preferences. */
+function parseProgress(raw: string | null): Progress {
+  const p: Progress = { levels: {} };
+  if (!raw) return p;
+  let data: Partial<Progress> | null;
   try {
-    const raw = storage.getItem(KEY);
-    const p = raw ? (JSON.parse(raw) as Progress) : undefined;
-    if (p && typeof p.levels === 'object') return p;
+    data = JSON.parse(raw);
   } catch {
-    // Corrupt or blocked storage: start fresh.
+    return p;
   }
-  return { levels: {} };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return p;
+  const { theme, current, levels } = data;
+  if (theme === 'dark' || theme === 'light') p.theme = theme;
+  if (LEVELS.some((l) => l.id === current)) p.current = current;
+  if (!levels || typeof levels !== 'object' || Array.isArray(levels)) return p;
+  for (const { id } of LEVELS) {
+    const entry = levels[id];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const { code, best } = entry;
+    const valid: LevelProgress = {};
+    if (typeof code === 'string') valid.code = code;
+    if (best && [best.cycles, best.sectors, best.lines].every((n) => Number.isSafeInteger(n) && n >= 0)) valid.best = best;
+    if (valid.code !== undefined || valid.best) p.levels[id] = valid;
+  }
+  return p;
 }
 
-export function saveProgress(p: Progress, storage: Pick<Storage, 'setItem'> = localStorage): void {
+export function loadProgress(storage?: Pick<Storage, 'getItem'>): Progress {
   try {
-    storage.setItem(KEY, JSON.stringify(p));
+    return parseProgress((storage ?? localStorage).getItem(KEY));
   } catch {
-    // Private browsing or quota: progress just isn't kept.
+    return { levels: {} };
+  }
+}
+
+/** Only an explicit code change (including reset to undefined) replaces a draft. */
+export function applyProgress(p: Progress, change: Partial<Progress>): void {
+  if (change.current !== undefined) p.current = change.current;
+  if (change.theme !== undefined) p.theme = change.theme;
+  if (!change.levels) return;
+  for (const [id, entry] of Object.entries(change.levels)) {
+    if ('code' in entry) (p.levels[id] ??= {}).code = entry.code;
+    if (entry.best) recordSolve(p, id, entry.best);
+  }
+}
+
+/** Apply just this action to the latest save, not the snapshot this tab opened. */
+export function saveProgress(change: Partial<Progress>, storage?: Pick<Storage, 'getItem' | 'setItem'>): Progress | undefined {
+  try {
+    const store = storage ?? localStorage;
+    const p = parseProgress(store.getItem(KEY));
+    applyProgress(p, change);
+    store.setItem(KEY, JSON.stringify(p));
+    return p;
+  } catch {
+    // A blocked read must not turn into a write of an empty save.
+    return undefined;
   }
 }
 

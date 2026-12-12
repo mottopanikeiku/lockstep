@@ -5,7 +5,7 @@ export type ArrayParam = {
   kind: 'array';
   name: string;
   type: ElemType;
-  /** [n] or [rows, cols]; only used for display. */
+  /** [n] or [rows, cols] in row-major order. */
   shape: number[];
   /** Input data, or omitted for outputs (which start as zeros). */
   data?: (rng: () => number, i: number) => number;
@@ -42,8 +42,10 @@ export interface Level {
   hint?: string;
   /** What the outputs should hold, computed in plain JS. */
   expected: (inputs: Inputs) => Record<string, ArrayLike<number>>;
-  /** Allowed error for float outputs, relative to the expected value's size (and absolute near zero). */
-  tolerance?: number;
+  /** Input generators for an additional, unscored correctness check. */
+  checkData?: Record<string, NonNullable<ArrayParam['data']>>;
+  /** Allow the larger of the absolute and relative bounds. Optionally check row sums against 1. */
+  tolerance?: { absolute: number; relative: number; rowSum?: number };
 }
 
 /** Deterministic PRNG so every player sees the same inputs. */
@@ -72,14 +74,15 @@ export const grid = (gx: number, gy: number, bx: number, by: number): Launch => 
 
 export const size = (p: ArrayParam) => p.shape.reduce((a, b) => a * b, 1);
 
-export function makeInputs(level: Level): Inputs {
+export function makeInputs(level: Level, overrides?: Level['checkData']): Inputs {
   const r = rng(level.id);
   const out: Inputs = {};
   for (const p of level.params) {
     if (p.kind === 'scalar') out[p.name] = p.value;
     else {
       const a = new Float64Array(size(p));
-      if (p.data) for (let i = 0; i < a.length; i++) a[i] = p.data(r, i);
+      const data = overrides?.[p.name] ?? p.data;
+      if (data) for (let i = 0; i < a.length; i++) a[i] = data(r, i);
       out[p.name] = a;
     }
   }

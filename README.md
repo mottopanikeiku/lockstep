@@ -1,45 +1,40 @@
 # lockstep
 
-![A dot product kernel playing back: the warp timeline fills in while the reduction switches off more lanes of each warp every round](docs/demo.gif)
+[**Open lockstep**](https://mottopanikeiku.github.io/lockstep/) to write small CUDA kernels and step through them one warp at a time. The simulator runs in your browser. No GPU or CUDA installation needed.
 
-lockstep is a browser game for learning GPU programming, in which you write small CUDA kernels and a simulated GPU runs them warp by warp, showing every thread, every memory access and what each one costs. You can play it at [mottopanikeiku.github.io/lockstep](https://mottopanikeiku.github.io/lockstep/), which is a static page that keeps your code and progress in the browser.
+**First run:** In **Map**, replace the comment with `out[i] = a[i] + 10.0f;` and press **Run**. In **Memory**, choose **Peak**. Follow lanes 7 and 8: their floats are neighbors, but byte 28 and byte 32 fall in different 32-byte sectors. **Next** takes you from the load to the store.
 
-## How to play
+## What changes when you swap x and y?
 
-Each level gives you a task, a launch configuration and a kernel signature, and when you press Run (Ctrl+Enter) with a correct kernel you get three scores against par. You can then play the run back or step through it with Alt+→, click a lane to see its variables, and read the editor margin to see which lines the cycles went to, while the Share button puts your solution in the URL for someone else to run.
+![Warp 0 reads 32 floats. Across fills four sectors; Down uses two words in each of sixteen sectors. Lane 7 reads a[7] across or a[280] down.](docs/warp-atlas/one-load.svg)
 
-Kernels are written in a subset of CUDA C with nothing added on top, covering `__global__`, `int`/`float`/`bool`, `__shared__` arrays, loops and branches, `threadIdx` and friends (unsigned, as in CUDA), `__syncthreads()`, `atomicAdd`, `__shfl_down_sync`/`__shfl_xor_sync`, `expf`, `fmaxf` and a few more. Every level's starter code and reference solution compiles unchanged with nvcc 13.4, which CI checks on each push by putting each kernel in a file with a host function that launches it the way the game does.
+In **Blocks 2D**, a warp spans two rows of 16 threads. Map `threadIdx.x` to the column and eight lanes fill each sector. Map it to the row and only two lanes share each sector. The whole kernel still adds 10 to every float, but this warp now touches four times as many sectors.
 
-## Levels
+Open **Warp atlas** in the game or [use it offline](docs/warp-atlas/README.md). Switch **Across** to **Down**, then try block **(2, 0)**. Which lanes still read?
 
-| | |
-|---|---|
-| Basics | map, zip, guard, map 2D, broadcast, blocks, blocks 2D |
-| Shared memory | neighbours, pooling, dot product, 1D convolution, prefix sum, axis sum |
-| Bigger kernels | matmul, tiled matmul, transpose, warp shuffle reduction, histogram, softmax, flash attention |
+## Read your run
 
-The first three open in order, and after that you can play any of them.
+- **Run** (`Ctrl`/`⌘` + `Enter`) checks fixed examples, not every possible input. Map also tests an array where `a[i]` differs from `i`. Both inputs can raise warnings. The first sets the score; if either fails, you can step through that example instead.
+- Solve Map, Zip and Guard in order to unlock the remaining levels, from shared memory reductions to tiled matrix multiplication and attention.
+- **Play** replays the run. `Alt` + `←` / `→` steps through instructions. Select a lane in **Threads** to inspect its variables. The editor margin totals cycles by source line.
+- In **Memory**, **Prev** and **Next** cycle through completed accesses. **Peak** finds the most expensive one, taking the first in a tie. Focus the diagram and use `←` / `→` to follow active lanes.
+- **Share** creates a snapshot. Editing or switching levels clears the link from the address bar. Opening a link leaves your saved draft alone until you edit or run the shared code.
 
-## Scoring
+Drafts and progress stay in this browser when local storage is available. Undo applies only to the current document.
 
-Par is the score of each level's reference solution, and the three scores are:
-
-- cycles, the total over all warps, where an instruction costs 1, a global access 4 more per 32-byte sector it touches, a shared access 1 more per bank wavefront, and a warp waiting at `__syncthreads()` keeps counting
-- sectors, the 32-byte pieces of global memory moved
-- lines, the lines of code
-
-The model is small on purpose and does not predict real GPU time, and [docs/cost-model.md](docs/cost-model.md) has all of it on one page. Divergent branches really run both sides, so they show up in cycles, and the simulator stops a run at out-of-bounds accesses, at data races in shared or global memory (judged the way compute-sanitizer's racecheck judges shared memory) and at barriers that not every thread of the block reaches.
+Par is the reference solution’s score in **cycles**, **sectors** and **lines of code**. For the loads above, count one issue cycle plus four per sector. These are [teaching costs](docs/cost-model.md), not hardware timings or measured DRAM traffic. [Watch a dot product replay](docs/demo.gif).
 
 ## Run locally
 
-```
+With Node.js 22.12+ and npm:
+
+```sh
 npm ci
-npm run dev      # http://localhost:5173/lockstep/
-npm test         # parser, simulator, and every level's reference solution
-npm run smoke    # builds, then solves and plays level 1 in headless Chromium
-npm run nvcc     # compiles every level's kernels, if nvcc is on your PATH
+npm run dev
 ```
 
-The smoke test needs `npx playwright install chromium` once. The parser, the IR with its post-dominator analysis and the warp simulator live in `src/lang`, `src/ir` and `src/sim`, and the only runtime dependency is CodeMirror for the editor.
+Open the `/lockstep/` URL Vite prints. The [parser](src/lang), [compiler IR](src/ir) and [simulator](src/sim) implement a CUDA C subset with branches, loops, shared arrays, barriers, atomics and warp shuffles.
 
-lockstep was inspired by Sasha Rush's [GPU-Puzzles](https://github.com/srush/GPU-Puzzles), which teaches the same ideas through Numba in a notebook. It is released under the MIT license.
+`npm test` runs the unit tests and level checks. For the browser smoke test, run `npx playwright install chromium` once, then `npm run smoke`. With `nvcc` on your path, `npm run nvcc` compiles the starter and reference kernels.
+
+lockstep was inspired by Sasha Rush's [GPU-Puzzles](https://github.com/srush/GPU-Puzzles), which teaches the same ideas through Numba in a notebook. Production builds include lockstep's [MIT license](LICENSE) and `THIRD-PARTY-LICENSES.md`.

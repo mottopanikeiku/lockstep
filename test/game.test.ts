@@ -40,6 +40,43 @@ describe('progress', () => {
     expect(p.levels.map.best).toEqual({ cycles: 40, sectors: 8, lines: 3 });
   });
 
+  it('isolates malformed saves without losing valid code or unlocking a level', () => {
+    const load = (levels: unknown) => loadProgress({ getItem: () => JSON.stringify({ levels, theme: 'sepia', current: 1 }) });
+    for (const levels of [null, [], 'map', { map: null }, { map: [{ code: 'x' }] }]) {
+      expect(load(levels)).toEqual({ levels: {} });
+    }
+    const best = { cycles: 36, sectors: 8, lines: 3 };
+    for (const invalid of [true, [], {}, { ...best, lines: -1 }, { ...best, cycles: '36' }, { ...best, sectors: 0.5 }]) {
+      const p = load({ map: { code: 'work in progress', best: invalid }, zip: { code: 123, best } });
+      expect(p.levels).toEqual({ map: { code: 'work in progress' }, zip: { best } });
+      expect(isUnlocked(p, 1)).toBe(false);
+    }
+  });
+
+  it('merges independent edits and best metrics, including a deliberate reset', () => {
+    let raw: string | null = null;
+    const store = { getItem: () => raw, setItem: (_: string, value: string) => { raw = value; } };
+    saveProgress({ levels: { map: { code: 'first', best: { cycles: 40, sectors: 8, lines: 3 } } } }, store);
+    saveProgress({ theme: 'dark' }, store);
+    saveProgress({ levels: { map: { code: 'revised' }, zip: { code: 'new' } } }, store);
+    saveProgress({ levels: { map: { best: { cycles: 36, sectors: 9, lines: 4 } } } }, store);
+    const best = { cycles: 36, sectors: 8, lines: 3 };
+    expect(loadProgress(store)).toEqual({ theme: 'dark', levels: { map: { code: 'revised', best }, zip: { code: 'new' } } });
+    saveProgress({ levels: { map: { code: undefined } } }, store);
+    expect(loadProgress(store).levels.map).toEqual({ best });
+  });
+
+  it('never overwrites inaccessible progress when reads fail but writes are allowed', () => {
+    let raw = '{"levels":{"map":{"code":"keep"}}}';
+    const store = {
+      getItem() { throw new DOMException('Denied', 'SecurityError'); },
+      setItem(_: string, value: string) { raw = value; },
+    };
+    expect(loadProgress(store)).toEqual({ levels: {} });
+    expect(saveProgress({ theme: 'dark' }, store)).toBeUndefined();
+    expect(JSON.parse(raw).levels.map.code).toBe('keep');
+  });
+
   it('survives missing or corrupt storage', () => {
     const store = new Map<string, string>();
     const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };

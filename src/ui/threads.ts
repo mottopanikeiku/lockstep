@@ -8,7 +8,7 @@ const ROW = 20;
 
 export interface ThreadsModel {
   warps: WarpView[];
-  block: { x: number; y: number };
+  selected: number | null;
   blockDim: { x: number; y: number };
 }
 
@@ -30,18 +30,41 @@ export class ThreadsView {
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly tooltip: Tooltip,
-    private readonly onLane: (warp: number, lane: number) => void,
+    private readonly onLane: (thread: number) => void,
   ) {
     canvas.addEventListener('pointermove', (e) => this.hover(e));
     canvas.addEventListener('pointerleave', () => this.tooltip.hide());
     canvas.addEventListener('click', (e) => {
       const hit = this.hit(e);
-      if (hit) this.onLane(hit.warp, hit.lane);
+      if (hit) this.select(hit.warp * 32 + hit.lane);
     });
+    canvas.addEventListener('keydown', (e) => {
+      if (!this.model || e.altKey) return;
+      const thread = this.model.selected ?? 0;
+      const last = this.model.blockDim.x * this.model.blockDim.y - 1;
+      const moves: Record<string, number> = {
+        ArrowLeft: thread - 1, ArrowRight: thread + 1,
+        ArrowUp: thread >= 32 ? thread - 32 : thread,
+        ArrowDown: thread + 32 <= last ? thread + 32 : thread,
+        Home: 0, End: last,
+      };
+      if (!(e.key in moves)) return;
+      e.preventDefault();
+      this.select(Math.max(0, Math.min(last, moves[e.key])));
+    });
+  }
+
+  private select(thread: number): void {
+    this.model!.selected = thread;
+    this.render();
+    this.onLane(thread);
   }
 
   set(model: ThreadsModel | null): void {
     this.model = model;
+    this.canvas.tabIndex = model ? 0 : -1;
+    this.canvas.setAttribute('aria-disabled', String(!model));
+    this.canvas.setAttribute('aria-valuemax', String(model ? model.blockDim.x * model.blockDim.y - 1 : 0));
     this.render();
   }
 
@@ -61,6 +84,9 @@ export class ThreadsView {
     const p = palette();
     ctx.font = `11px ${p.mono}`;
     ctx.textBaseline = 'middle';
+    const current = m?.selected ?? 0;
+    this.canvas.setAttribute('aria-valuenow', String(current));
+    this.canvas.setAttribute('aria-valuetext', m ? `Warp ${Math.floor(current / 32)}, lane ${current % 32}` : 'No run yet');
     if (!m) {
       ctx.fillStyle = p.ink3;
       ctx.fillText('No run yet.', 0, 12);
@@ -102,6 +128,11 @@ export class ThreadsView {
           }
           ctx.stroke();
           ctx.restore();
+        }
+        if (m.selected === row * 32 + l) {
+          ctx.strokeStyle = p.ink;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x, y, cell, cell);
         }
         if (l % 8 === 7 && l < 31) {
           ctx.fillStyle = p.rule;

@@ -218,7 +218,7 @@ __global__ void histogram(const int* a, int* hist, int n) {
       { kind: 'scalar', name: 'cols', type: 'int', value: 128 },
     ],
     launch: grid(16, 1, 128, 1),
-    tolerance: 1e-5,
+    tolerance: { absolute: 1e-9, relative: 1e-5, rowSum: 1e-6 },
     starter: `#define TPB 128
 
 __global__ void softmax(const float* x, float* out, int cols) {
@@ -277,7 +277,7 @@ __global__ void softmax(const float* x, float* out, int cols) {
       { kind: 'scalar', name: 'nkeys', type: 'int', value: 128 },
     ],
     launch: grid(2, 1, 16, 16),
-    tolerance: 1e-4,
+    tolerance: { absolute: 1e-6, relative: 1e-4 },
     starter: `#define D 16   // head size
 #define BQ 16  // queries per block
 #define BK 32  // keys per tile

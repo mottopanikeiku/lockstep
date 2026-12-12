@@ -60,7 +60,7 @@ export type BinaryOp =
   | '&&' | '||';
 
 export type Expr =
-  | { k: 'num'; value: number; float: boolean; loc: Loc }
+  | { k: 'num'; value: number; float: boolean; unsigned?: boolean; loc: Loc }
   | { k: 'bool'; value: boolean; loc: Loc }
   | { k: 'name'; name: string; loc: Loc }
   | { k: 'member'; obj: string; prop: string; loc: Loc }

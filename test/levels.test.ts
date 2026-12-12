@@ -48,6 +48,55 @@ describe('levels', () => {
     expect(a.problem).toMatchObject({ kind: 'signature', message: `this level's kernel takes (const float* a, float* out)` });
   });
 
+  it('replay the counterexample when Map computes from the index alone', () => {
+    const map = LEVELS[0];
+    const a = attempt(map, map.reference.replace('a[i]', 'i'), { trace: true });
+    expect(a.solved).toBe(false);
+    expect(a.score).toBeUndefined();
+    expect(a.problem).toMatchObject({ kind: 'wrong', line: 3 });
+    expect(a.problem!.message).toContain('Second input');
+    const input = a.inputs.a as Float64Array;
+    expect(input.some((x) => x < 0)).toBe(true);
+    expect(a.outputs[0].expected[0]).toBe(input[0] + 10);
+    expect(a.outputs[0].actual[0]).toBe(10);
+    expect(a.sim!.trace!.steps).toBeGreaterThan(0);
+  });
+
+  it('show faults on the second input but only score the first launch', () => {
+    const map = LEVELS[0];
+    const branch = map.reference.replace('out[i] =', 'if (a[i] < 0) out[i] = a[32]; else out[i] =');
+    const failed = attempt(map, branch, { trace: true });
+    expect(failed.problem).toMatchObject({ kind: 'oob', line: 3 });
+    expect(failed.problem!.message).toContain('Second input');
+    expect(failed.score).toBeUndefined();
+    const solved = attempt(map, branch.replace('a[32]', 'a[i] + 10.0f'));
+    expect(solved.solved).toBe(true);
+    expect((solved.inputs.a as Float64Array)[0]).toBe(0);
+    expect(solved.score?.cycles).toBe(solved.sim!.metrics.cycles);
+  });
+
+  it('keep a second-input warning even when fmaxf discards the uninitialized value', () => {
+    const map = LEVELS[0];
+    const src = map.reference.replace('out[i] = a[i]', `__shared__ float s[32];
+  float x = a[i];
+  if (x < 0.0f) x = fmaxf(x, s[i]);
+  out[i] = x`);
+    const first = attempt({ ...map, checkData: undefined }, src, { trace: true });
+    const both = attempt(map, src, { trace: true });
+    expect(both.solved).toBe(true);
+    expect(both.warnings).toContainEqual(expect.objectContaining({ line: 5, message: expect.stringMatching(/^Second input: .*s\[2\]/) }));
+    expect(both.sim!.notes).toEqual([]);
+    expect(both.score).toEqual(first.score);
+    expect(both.sim!.trace!.steps).toBe(first.sim!.trace!.steps);
+    expect(both.inputs.a).toEqual(first.inputs.a);
+  });
+
+  it('distinguish adjacent float values in the error message', () => {
+    const map = LEVELS[0];
+    const a = attempt(map, map.reference.replace('10.0f', '10.000001f'));
+    expect(a.problem?.message).toMatch(/^out\[0\] should be 10 but is 10\.\d+ \(6 wrong values\)$/);
+  });
+
   it('report the first wrong value and point at the store', () => {
     const src = LEVELS[0].reference.replace('10.0f', '11.0f');
     const a = attempt(LEVELS[0], src);

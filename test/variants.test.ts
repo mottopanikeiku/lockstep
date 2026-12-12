@@ -211,6 +211,26 @@ describe('buggy solutions are caught', () => {
     expect(a.problem).toMatchObject({ kind: 'race', line: 3 });
   });
 
+  it('softmax: a small absolute offset badly distorts the smallest probabilities', () => {
+    const a = fails('softmax', edit('softmax', 'e / s;', 'e / s + 9.0e-6f;'));
+    const { expected, wrong } = a.outputs[0];
+    expect(wrong).toContain(expected.indexOf(Math.min(...expected)));
+    expect(a.problem?.kind).toBe('wrong');
+  });
+
+  it('softmax: checks normalization even when each element is within tolerance', () => {
+    const a = fails('softmax', edit('softmax', 'e / s;', '(e / s) * 1.000005f;'));
+    expect(a.outputs[0].wrong).toEqual([]);
+    expect(a.problem?.message).toMatch(/row 0 sums to 1\.00000\d+.*expected 1/);
+    passes('softmax', edit('softmax', 'e / s;', '(e / s) * 1.0000002f;'));
+  });
+
+  it('attention: small outputs use an absolute floor, not a blanket 1e-4 allowance', () => {
+    const a = fails('attention', edit('attention', 'acc / l;', 'acc / l + 9.0e-6f;'));
+    expect(a.problem?.kind).toBe('wrong');
+    expect(a.outputs[0].wrong.length).toBeLessThan(a.outputs[0].actual.length);
+  });
+
   it('softmax: reusing the scratch array without a barrier', () => {
     const a = fails('softmax', edit('softmax', /(m = fmaxf\(fmaxf[^\n]*\n)\s*__syncthreads\(\);\n/, '$1'));
     expect(a.problem?.kind).toBe('race');

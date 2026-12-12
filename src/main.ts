@@ -1,12 +1,13 @@
 import './style.css';
-import { fmt, signature, verdict, type Attempt } from './game/attempt';
-import { isSolved, isUnlocked, loadProgress, recordSolve, saveProgress } from './game/progress';
+import { fmt, mismatch, signature, verdict, type Attempt } from './game/attempt';
+import { applyProgress, isSolved, isUnlocked, loadProgress, saveProgress, type Progress } from './game/progress';
 import { decodeShare, encodeShare } from './game/share';
 import type { RunReply, RunRequest } from './game/worker';
 import type { Instr } from './ir/ir';
 import { LEVELS, PAR } from './levels';
 import type { Level, Par } from './levels/types';
 import { simulate } from './sim/machine';
+import { AccessView, bankSummary } from './ui/access';
 import { contentWidth, fitCanvas, palette, Tooltip } from './ui/canvas';
 import { compact, createEditor } from './ui/editor';
 import { MemoryView, type GlobalArrayInfo } from './ui/memory';
@@ -16,7 +17,8 @@ import { Timeline } from './ui/timeline';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-const progress = loadProgress();
+let progress = loadProgress();
+let persistent = true;
 const tooltip = new Tooltip();
 
 const state = {
@@ -26,7 +28,7 @@ const state = {
   step: 0,
   block: 0,
   stale: false,
-  inspect: null as { warp: number; lane: number } | null,
+  inspect: null as number | null,
 };
 
 const level = () => LEVELS[state.index];
@@ -34,39 +36,83 @@ const level = () => LEVELS[state.index];
 // ---- editor ----
 
 let saveTimer = 0;
+let baseCode: string;
+let sharedSource = false;
 const editor = createEditor($('editor'), {
   onChange() {
+    clearShare();
     stopPlay();
-    if (state.run && !state.stale) {
-      state.stale = true;
-      $('right').classList.add('stale');
-    }
+    if (state.run && !state.stale) markStale();
     clearTimeout(saveTimer);
-    saveTimer = window.setTimeout(saveCode, 400);
+    saveTimer = window.setTimeout(flushCode, 400);
   },
   onRun: () => void run(),
   onStep: (dir) => void step(dir),
 });
 
-function saveCode(): void {
-  const code = editor.getCode();
-  const entry = (progress.levels[level().id] ??= {});
-  entry.code = code === level().starter ? undefined : code;
-  saveProgress(progress);
+function markStale(): void {
+  state.stale = true;
+  $('right').inert = true;
+  $('problem').className = 'problem warn';
+  $('problem').textContent = 'Code changed. Run again to update the trace.';
 }
+
+function updateProgress(change: Partial<Progress>): void {
+  const saved = persistent && saveProgress(change);
+  if (saved) {
+    progress = saved;
+    return;
+  }
+  // Once a write fails, keep subsequent edits and unlocks together in this tab.
+  persistent = false;
+  $('storage-warning').hidden = false;
+  applyProgress(progress, change);
+}
+
+function cancelSave(): void {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+}
+
+function saveCode(code: string): void {
+  cancelSave();
+  baseCode = code;
+  if (sharedSource) {
+    sharedSource = false;
+    $('brief').querySelector('.shared-note')?.remove();
+  }
+  const l = level();
+  updateProgress({ levels: { [l.id]: { code: code === l.starter ? undefined : code } } });
+}
+
+function flushCode(): void {
+  if (!saveTimer) return;
+  const code = editor.getCode();
+  // Editing and undoing back to the opened document need not replace a saved draft.
+  if (code === baseCode) cancelSave();
+  else saveCode(code);
+}
+
+window.addEventListener('pagehide', flushCode);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushCode();
+});
 
 // ---- views ----
 
-const timeline = new Timeline($<HTMLCanvasElement>('timeline'), tooltip, (s) => {
+function jumpToStep(s: number): void {
   stopPlay();
   seek(s);
-});
-const threads = new ThreadsView($<HTMLCanvasElement>('threads'), tooltip, (warp, lane) => {
-  if (!state.replay) return;
-  state.inspect = { warp: state.block * state.replay.warpsPerBlock + warp, lane };
+}
+
+const timeline = new Timeline($<HTMLCanvasElement>('timeline'), tooltip, jumpToStep);
+const threads = new ThreadsView($<HTMLCanvasElement>('threads'), tooltip, (thread) => {
+  stopPlay();
+  state.inspect = thread;
   renderLane();
 });
-const memory = new MemoryView($('memory'), tooltip);
+const access = new AccessView($('access'), jumpToStep);
+const memory = new MemoryView($('memory'), tooltip, access);
 
 // ---- level brief ----
 
@@ -87,11 +133,10 @@ function launchText(l: Level): string {
 
 /** Shown above the first level, for people who have never written CUDA. */
 const INTRO =
-  'A CUDA kernel is a function that many GPU threads run at once, each on its own piece of data. ' +
-  'This game runs your kernels on a simulated GPU, where threads move in warps of 32, and shows every step they take ' +
-  'and what it costs against par, the score of a reference solution. Finish the kernel below and press Run.';
+  'A CUDA kernel is a function that many GPU threads run at once. Finish the assignment below and press Run. ' +
+  'Then choose Peak in Memory to see how 32 threads (one warp) share a load.';
 
-function renderBrief(note = ''): void {
+function renderBrief(): void {
   const l = level();
   const par = PAR[l.id];
   const solved = isSolved(progress, l.id);
@@ -111,7 +156,7 @@ function renderBrief(note = ''): void {
     </dl>
     ${l.hint ? `<details><summary>Hint</summary><p>${prose(l.hint)}</p></details>` : ''}
     ${solved ? `<details><summary>Reference solution (the par score)</summary><pre>${escapeHtml(l.reference)}</pre></details>` : ''}
-    ${note ? `<p class="shared-note">${note}</p>` : ''}`;
+    ${sharedSource ? '<p class="shared-note">Shared code. Running or editing it replaces your saved draft for this level.</p>' : ''}`;
   $('level-button').textContent = `${String(state.index + 1).padStart(2, '0')} · ${l.title}  ▾`;
 }
 
@@ -142,30 +187,36 @@ function renderLevelList(): void {
   );
 }
 
-function loadLevel(index: number, code?: string, note = ''): void {
+function loadLevel(index: number, code?: string): void {
   cancelRun();
-  clearTimeout(saveTimer);
+  flushCode();
+  clearShare();
   state.index = index;
-  progress.current = level().id;
-  saveProgress(progress);
-  renderBrief(note);
-  editor.setCode(code ?? progress.levels[level().id]?.code ?? level().starter);
-  // Loading is not editing: don't let the change listener save this code.
-  clearTimeout(saveTimer);
+  updateProgress({ current: level().id });
+  sharedSource = code !== undefined;
+  baseCode = code ?? progress.levels[level().id]?.code ?? level().starter;
+  renderBrief();
+  editor.setCode(baseCode);
   clearRun();
 }
 
 function clearRun(): void {
   stopPlay();
   state.run = null;
-  state.replay = null;
   state.stale = false;
   state.inspect = null;
-  $('right').classList.remove('stale');
+  $('right').inert = false;
   $('problem').replaceChildren();
   $('problem').className = 'problem';
-  editor.setLineCycles(null);
+  clearReplay();
   editor.setMarks({});
+  renderScore();
+  renderOutputs();
+}
+
+function clearReplay(): void {
+  state.replay = null;
+  editor.setLineCycles(null);
   timeline.setRun(null, -1);
   timeline.render();
   threads.set(null);
@@ -174,8 +225,6 @@ function clearRun(): void {
   $('block-label').textContent = '';
   $('step-info').textContent = '';
   $('lane-info').replaceChildren();
-  renderScore();
-  renderOutputs();
 }
 
 // ---- running ----
@@ -210,11 +259,12 @@ function cancelRun(): void {
 
 /** Run the editor's code; resolves to whether this run's result made it to the screen. */
 function run(): Promise<boolean> {
+  if (share?.incoming) clearShare();
   stopPlay();
   cancelRun();
-  saveCode();
   const id = ++runSeq;
   const code = editor.getCode();
+  if (sharedSource || code !== baseCode) saveCode(code);
   setBusy(true);
   return new Promise((resolve) => {
     pending = { id, code, index: state.index, resolve };
@@ -233,12 +283,12 @@ function finishRun(reply: RunReply): void {
     p.resolve(false);
     return;
   }
-  showAttempt(reply.attempt);
-  // Edits made while the kernel ran make this result stale straight away.
   if (editor.getCode() !== p.code) {
-    state.stale = true;
-    $('right').classList.add('stale');
+    markStale();
+    p.resolve(false);
+    return;
   }
+  showAttempt(reply.attempt);
   p.resolve(true);
 }
 
@@ -247,13 +297,12 @@ function showAttempt(a: Attempt): void {
   state.run = a;
   state.stale = false;
   state.inspect = null;
-  $('right').classList.remove('stale');
+  $('right').inert = false;
   let note = '';
   if (a.solved && a.score) {
     const prev = progress.levels[l.id]?.best;
-    note = verdict(a.score, PAR[l.id], prev && { ...prev });
-    recordSolve(progress, l.id, a.score);
-    saveProgress(progress);
+    note = verdict(a.score, PAR[l.id], prev);
+    updateProgress({ levels: { [l.id]: { best: a.score } } });
     renderBrief();
   }
   const k = a.compiled.ok ? a.compiled.kernel : null;
@@ -273,14 +322,11 @@ function showAttempt(a: Attempt): void {
     memory.setRun(state.replay, arrays);
     timeline.setRun(state.replay, a.problem?.step ?? -1);
     editor.setLineCycles(a.sim!.lineCycles);
+    $('lane-info').replaceChildren();
     renderBlockButtons();
     seek(a.problem?.step ?? trace.steps - 1);
   } else {
-    state.replay = null;
-    timeline.setRun(null, -1);
-    timeline.render();
-    threads.set(null);
-    memory.setRun(null, []);
+    clearReplay();
     editor.setMarks({ error: a.problem?.line, warnings: a.warnings.map((w) => w.line) });
   }
   renderProblem(a, note);
@@ -305,6 +351,8 @@ let playFrame = 0;
 let playStarting = false;
 
 function setPlaying(on: boolean): void {
+  access.setPlaying(on);
+  $('step-info').setAttribute('aria-live', on ? 'off' : 'polite');
   const b = $('play');
   b.textContent = on ? 'Pause' : 'Play';
   b.setAttribute('aria-pressed', String(on));
@@ -344,6 +392,7 @@ function stopPlay(): void {
 }
 
 let laneTimer = 0;
+const stacked = matchMedia('(max-width: 1000px)');
 
 function seek(s: number): void {
   const r = state.replay;
@@ -353,18 +402,22 @@ function seek(s: number): void {
   if (block !== state.block) {
     state.block = block;
     state.inspect = null;
-    renderBlockButtons();
+    $('lane-info').replaceChildren();
+    $('block-label').textContent = r.blocks > 1 ? `block ${blockName(block)}` : '';
+    for (const [i, button] of $('blocks').querySelectorAll('button').entries()) {
+      button.setAttribute('aria-pressed', String(i === block));
+    }
   }
   timeline.setStep(s);
-  const { launch } = level();
-  threads.set({ warps: r.warpsAt(s, block), block: { x: block % launch.grid.x, y: Math.floor(block / launch.grid.x) }, blockDim: launch.block });
+  threads.set({ warps: r.warpsAt(s, block), blockDim: r.launch.block, selected: state.inspect });
   memory.setStep(s, block);
   const ins = r.kernel.code[r.trace.pc[s]];
   editor.setMarks({ step: ins.line, error: state.run?.problem?.line, warnings: state.run?.warnings.map((w) => w.line) });
-  editor.scrollToLine(ins.line);
+  // In the stacked layout CodeMirror would scroll the entire page away from the trace.
+  if (!stacked.matches || editor.view.hasFocus) editor.scrollToLine(ins.line);
   renderStepInfo();
   clearTimeout(laneTimer);
-  if (state.inspect) laneTimer = window.setTimeout(renderLane, 120);
+  if (state.inspect !== null) laneTimer = window.setTimeout(renderLane, 120);
 }
 
 function renderBlockButtons(): void {
@@ -380,11 +433,9 @@ function renderBlockButtons(): void {
       btn.textContent = grid.y > 1 ? `(${b % grid.x},${Math.floor(b / grid.x)})` : `${b}`;
       btn.setAttribute('aria-pressed', String(b === state.block));
       btn.setAttribute('aria-label', `Jump to block ${btn.textContent}`);
-      btn.addEventListener('click', () => {
-        const first = r.firstStepOfBlock(b);
-        stopPlay();
-        if (first >= 0) seek(first);
-      });
+      const first = r.firstStepOfBlock(b);
+      btn.disabled = first < 0;
+      btn.addEventListener('click', () => jumpToStep(first));
       return btn;
     }),
   );
@@ -404,8 +455,12 @@ function describe(ins: Instr, units: number, s: number): string {
     case 'st':
     case 'atom': {
       const verb = ins.op === 'ld' ? 'load' : ins.op === 'st' ? 'store' : `atomic ${ins.fn}`;
+      if (!units) {
+        const recorded = r.trace.accStart[s + 1] - r.trace.accStart[s];
+        return `${verb} <b>${name(ins.space, ins.buf)}</b> · incomplete access (${recorded} lane${recorded === 1 ? '' : 's'} recorded)`;
+      }
       if (ins.space === 'global') return `${verb} <b>${name('global', ins.buf)}</b> · ${units} sector${units === 1 ? '' : 's'}`;
-      return `${verb} <b>${name('shared', ins.buf)}</b> (shared) · ${units <= 1 ? 'no bank conflict' : `${units}-way bank conflict`}`;
+      return `${verb} <b>${name('shared', ins.buf)}</b> (shared) · ${bankSummary(units, ins.op === 'atom')}`;
     }
     case 'cbr':
       return r.trace.divergences.includes(s) ? 'branch · <b>the warp splits</b>' : 'branch · all lanes agree';
@@ -440,7 +495,7 @@ function renderStepInfo(): void {
     `step <b>${(s + 1).toLocaleString('en-US')}</b> of ${t.steps.toLocaleString('en-US')}` +
     (r.blocks > 1 ? ` · block ${blockName(r.blockOfStep(s))}` : '') +
     ` · warp ${warp} · line ${ins.line}: <code>${escapeHtml(src.length > 60 ? src.slice(0, 57) + '...' : src)}</code><br>` +
-    `${describe(ins, t.units[s], s)} · ${lanes} of 32 lanes · ${t.cost[s]} cycle${t.cost[s] === 1 ? '' : 's'}` +
+    `${describe(ins, t.units[s], s)} · ${lanes} of 32 lanes active · ${t.cost[s]} cycle${t.cost[s] === 1 ? '' : 's'}` +
     (t.depth[s] > 1 ? ' · <b>diverged</b>' : '');
 }
 
@@ -455,29 +510,30 @@ function popcount(m: number): number {
 
 function renderLane(): void {
   const box = $('lane-info');
-  const sel = state.inspect;
+  const tid = state.inspect;
   const a = state.run;
-  if (!sel || !a?.compiled.ok || !state.replay) return box.replaceChildren();
+  const r = state.replay;
+  if (tid === null || !a?.compiled.ok || !r) return box.replaceChildren();
   const k = a.compiled.kernel;
   const l = level();
+  const warp = Math.floor(tid / 32);
+  const lane = tid % 32;
   const args = l.params.map((p) => a.inputs[p.name]);
-  const res = simulate(k, l.launch, args, { inspect: { step: state.step, warp: sel.warp } });
-  const r = state.replay;
-  const tid = (sel.warp % r.warpsPerBlock) * 32 + sel.lane;
+  const res = simulate(k, l.launch, args, { inspect: { step: state.step, warp: state.block * r.warpsPerBlock + warp } });
   const bx = l.launch.block.x;
   const who = l.launch.block.y > 1 ? `thread (${tid % bx}, ${Math.floor(tid / bx)})` : `thread ${tid}`;
-  const head = `${who}${r.blocks > 1 ? ` of block ${blockName(Math.floor(sel.warp / r.warpsPerBlock))}` : ''}, lane ${sel.lane} of warp ${sel.warp % r.warpsPerBlock}, after step ${(state.step + 1).toLocaleString('en-US')}`;
+  const head = `${who}${r.blocks > 1 ? ` of block ${blockName(state.block)}` : ''}, lane ${lane} of warp ${warp}, after step ${(state.step + 1).toLocaleString('en-US')}`;
   if (!res.inspected) {
-    box.textContent = `${head}: not started yet.`;
+    box.textContent = `${head}: the instruction did not complete.`;
     return;
   }
-  if (!((res.inspected.live >>> sel.lane) & 1)) {
+  if (!((res.inspected.live >>> lane) & 1)) {
     box.textContent = `${head}: this thread has returned.`;
     return;
   }
   const regs = res.inspected.regs;
   const show = (type: string, v: number) => (type === 'bool' ? (v ? 'true' : 'false') : fmt(v));
-  const vars = k.vars.map((v) => `${v.name} = ${show(v.type, v.reg === undefined ? v.value! : regs[v.reg * 32 + sel.lane])}`);
+  const vars = k.vars.map((v) => `${v.name} = ${show(v.type, v.reg === undefined ? v.value! : regs[v.reg * 32 + lane])}`);
   box.innerHTML = `${escapeHtml(head)}<div class="vars">${vars.map((v) => `<span>${escapeHtml(v)}</span>`).join('') || '<span class="muted">no variables declared</span>'}</div>`;
 }
 
@@ -585,9 +641,8 @@ function renderOutputs(): void {
     const shape = spec?.kind === 'array' ? spec.shape : [o.expected.length];
     const row = document.createElement('div');
     const wrong = new Set(o.wrong);
-    row.innerHTML = `<div><code>${escapeHtml(o.name)}</code> <span class="${o.wrong.length ? 'mem-live bad' : 'muted'}">${
-      o.wrong.length ? `${o.wrong.length} of ${o.expected.length} wrong` : `all ${o.expected.length} values match`
-    }</span></div>`;
+    const status = o.rowError ?? (o.wrong.length ? `${o.wrong.length} of ${o.expected.length} wrong` : `all ${o.expected.length} values match`);
+    row.innerHTML = `<div><code>${escapeHtml(o.name)}</code> <span class="${o.wrong.length || o.rowError ? 'mem-live bad' : 'muted'}">${escapeHtml(status)}</span></div>`;
     const grids = document.createElement('div');
     grids.className = 'out-row';
     for (const [label, values] of [['expected', o.expected], ['actual', o.actual]] as const) {
@@ -599,7 +654,7 @@ function renderOutputs(): void {
       grids.append(fig);
       const cols = shape.length === 2 ? shape[1] : Math.min(32, values.length);
       const rows = Math.ceil(values.length / cols);
-      const avail = contentWidth(box, 600);
+      const avail = contentWidth(box, 600) - 1;
       const cw = Math.max(3, Math.min(26, Math.floor(avail / cols)));
       const ch = Math.max(2, Math.min(cw, Math.floor(160 / rows)));
       const ctx = fitCanvas(canvas, cols * cw + 1, rows * ch + 1);
@@ -629,7 +684,7 @@ function renderOutputs(): void {
       const ul = document.createElement('ul');
       for (const j of o.wrong.slice(0, 5)) {
         const li = document.createElement('li');
-        li.textContent = `${o.name}[${j}]: expected ${fmt(o.expected[j])}, got ${fmt(o.actual[j])}`;
+        li.textContent = mismatch(o, j);
         ul.append(li);
       }
       row.append(ul);
@@ -642,17 +697,41 @@ function renderOutputs(): void {
 
 function setTheme(theme: 'light' | 'dark'): void {
   document.documentElement.dataset.theme = theme;
-  progress.theme = theme;
-  saveProgress(progress);
+  updateProgress({ theme });
   rerender();
 }
 
 function rerender(): void {
   timeline.invalidate();
   timeline.render();
-  if (state.replay) seek(state.step);
+  if (state.replay && !state.stale) seek(state.step);
   else threads.render();
   renderOutputs();
+}
+
+// Only the current request may replace the document or publish a link.
+let share: { hash: string; incoming: boolean } | null = null;
+
+function clearShare(): void {
+  if (share?.hash && location.hash === share.hash) {
+    history.replaceState(history.state, '', location.pathname + location.search);
+  }
+  share = null;
+}
+
+async function previewShare(): Promise<void> {
+  const { hash } = location;
+  if (!hash) {
+    share = null;
+    return;
+  }
+  const request = { hash, incoming: true };
+  share = request;
+  const shared = await decodeShare(hash);
+  if (share !== request || location.hash !== hash) return;
+  const index = shared ? LEVELS.findIndex((l) => l.id === shared.levelId) : -1;
+  if (shared && index >= 0) loadLevel(index, shared.code);
+  else share = null;
 }
 
 function toast(text: string): void {
@@ -669,9 +748,22 @@ $('step').addEventListener('click', () => void step(1));
 $('step-back').addEventListener('click', () => void step(-1));
 $('play').addEventListener('click', () => (playFrame ? stopPlay() : void startPlay()));
 $('reset').addEventListener('click', () => {
-  if (editor.getCode() !== level().starter && !confirm('Replace your code with the starter code?')) return;
-  editor.setCode(level().starter);
-  saveCode();
+  const l = level();
+  const code = editor.getCode();
+  if (code === l.starter || !confirm('Replace the code in this editor with the starter code?')) return;
+
+  // The confirmation covers this document, not an unseen draft saved in another tab.
+  const saved = (persistent ? loadProgress() : progress).levels[l.id]?.code;
+  if (saved !== undefined && saved !== baseCode && saved !== code) {
+    cancelSave();
+    loadLevel(state.index);
+    toast('Opened the different saved draft instead of deleting it.');
+    return;
+  }
+  cancelRun();
+  clearShare();
+  editor.setCode(l.starter);
+  saveCode(l.starter);
   clearRun();
 });
 $('level-button').addEventListener('click', () => {
@@ -680,53 +772,51 @@ $('level-button').addEventListener('click', () => {
 });
 $('help-button').addEventListener('click', () => ($('help') as HTMLDialogElement).showModal());
 $('share').addEventListener('click', async () => {
-  const hash = await encodeShare(level().id, editor.getCode());
-  const url = `${location.origin}${location.pathname}#${hash}`;
-  history.replaceState(null, '', `#${hash}`);
+  clearShare();
+  const previousHash = location.hash;
+  const request = { hash: '', incoming: false };
+  share = request;
+  const hash = `#${await encodeShare(level().id, editor.getCode())}`;
+  if (share !== request || location.hash !== previousHash) return;
+  request.hash = hash;
+  history.replaceState(history.state, '', hash);
   try {
-    await navigator.clipboard.writeText(url);
-    toast('Link to this solution copied');
+    await navigator.clipboard.writeText(`${location.origin}${location.pathname}${hash}`);
+    toast('Link copied');
   } catch {
-    toast('Link is in the address bar');
+    if (location.hash === hash) toast('Link is in the address bar');
   }
 });
 
 document.addEventListener('keydown', (e) => {
-  const inEditor = (e.target as HTMLElement).closest?.('.cm-editor');
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !inEditor) {
+  if (e.defaultPrevented || (e.target as HTMLElement).closest('.cm-editor, dialog')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault();
     void run();
-  } else if (e.altKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !inEditor) {
+  } else if (e.altKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
     e.preventDefault();
     void step(e.key === 'ArrowRight' ? 1 : -1);
-  } else if (e.key === '?' && !inEditor && !(e.target instanceof HTMLInputElement)) {
+  } else if (e.key === '?') {
     ($('help') as HTMLDialogElement).showModal();
   }
 });
 
 let resizeFrame = 0;
 window.addEventListener('resize', () => {
+  tooltip.hide();
   cancelAnimationFrame(resizeFrame);
   resizeFrame = requestAnimationFrame(rerender);
 });
 
 // ---- start ----
 
-async function start(): Promise<void> {
-  const shared = location.hash ? await decodeShare(location.hash) : null;
-  const sharedIndex = shared ? LEVELS.findIndex((l) => l.id === shared.levelId) : -1;
-  if (shared && sharedIndex >= 0) {
-    history.replaceState(null, '', location.pathname);
-    loadLevel(
-      sharedIndex,
-      shared.code,
-      'Someone shared this solution with you, so press Run to see how it does, but note that running or editing it replaces your saved code for this level.',
-    );
-    return;
-  }
+function start(): void {
+  // Start with a real draft even if the first link is slow to decode.
   const saved = LEVELS.findIndex((l) => l.id === progress.current);
   const firstOpen = LEVELS.findIndex((l, i) => isUnlocked(progress, i) && !isSolved(progress, l.id));
   loadLevel(saved >= 0 && isUnlocked(progress, saved) ? saved : Math.max(0, firstOpen));
+  window.addEventListener('hashchange', previewShare);
+  if (location.hash) void previewShare();
 }
 
-void start();
+start();

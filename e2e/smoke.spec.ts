@@ -30,6 +30,20 @@ test('loads the game and solves level 1', async ({ page }) => {
   await expect(page.locator('#step-info')).toContainText('store out');
   await expect(page.locator('.cm-step-line')).toHaveText('  out[i] = a[i] + 10.0f;');
 
+  // The timeline and the global shortcut must not both step on the same key.
+  await page.locator('#timeline').press('Alt+ArrowLeft');
+  await expect(page.locator('#step-info')).toContainText('step 2 of 4');
+
+  // The load and store tie. Peak finds the load, and its selected lane follows the store.
+  await page.getByRole('button', { name: /Peak/ }).click();
+  const lane = page.getByRole('slider', { name: 'Follow an active lane' });
+  await lane.press('End');
+  await expect(lane).toHaveAttribute('aria-valuetext', /Lane 31 reads a\[31\].*sector 3, word 7/);
+  await page.getByRole('button', { name: 'Next memory access' }).click();
+  await expect(lane).toHaveAttribute('aria-valuetext', /Lane 31 writes out\[31\]/);
+  await lane.press('Home');
+  await expect(lane).toHaveAttribute('aria-valuetext', /Lane 0 writes out\[0\].*sector 0, word 0/);
+
   // A shared link opens the same code in a fresh page.
   await page.getByRole('button', { name: 'Share' }).click();
   await expect(page).toHaveURL(/#map\/[A-Za-z0-9_-]+$/);

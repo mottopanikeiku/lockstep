@@ -36,6 +36,8 @@ interface At {
  */
 export type Instr = At &
   (
+    /** Local lifetime markers, not issued instructions. Only a failed check appears in replay. */
+    | { op: 'clear' | 'check'; reg: number }
     | { op: 'mov'; dst: number; a: number }
     /** `unsigned` makes div, rem, shr, min, max and comparisons treat both operands as unsigned ints. */
     | { op: 'bin'; fn: BinFn; float: boolean; unsigned?: boolean; dst: number; a: number; b: number }
@@ -48,7 +50,7 @@ export type Instr = At &
     | { op: 'atom'; fn: AtomFn; space: Space; buf: number; idx: number; val: number; dst: number }
     | { op: 'shfl'; mode: ShflMode; dst: number; val: number; arg: number; mask: number; width: number }
     | { op: 'bar' }
-    | { op: 'syncwarp' }
+    | { op: 'syncwarp'; mask: number }
     | { op: 'br'; target: number }
     | { op: 'cbr'; cond: number; t: number; f: number; join: number }
     /** `early` for a return statement, false where the kernel body ends. */

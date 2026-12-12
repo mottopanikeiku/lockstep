@@ -14,14 +14,16 @@ import type {
   UnFn,
   ValType,
 } from './ir';
-import { binOp, cvtOp, DivideByZero, unOp } from './ops';
+import { binOp, cvtOp, DivideByZero, InvalidShift, unOp } from './ops';
 import { postDominators } from './postdom';
 
-/**
- * A value during lowering: either a register or a compile-time constant. `u` marks an int that CUDA types
- * as unsigned, which is anything computed from threadIdx, blockIdx, blockDim or gridDim before it lands in a variable.
- */
-type V = { t: ValType; reg: number; c?: undefined; u?: boolean } | { t: ValType; c: number; reg?: undefined; u?: undefined };
+/** Signed and unsigned expressions share register bits, not arithmetic or conversion rules. */
+type ExprType = ValType | 'uint';
+type Constant = { t: ExprType; c: number; reg?: undefined };
+/** `read` follows a potentially unwritten local through identities until an instruction consumes it. */
+type V = Constant | { t: ExprType; reg: number; c?: undefined; read?: Loc };
+type Unary = Extract<Expr, { k: 'unary' }>;
+type Call = Extract<Expr, { k: 'call' }>;
 
 type Sym =
   | { k: 'var'; reg: number; t: ValType; isConst: boolean }
@@ -30,9 +32,11 @@ type Sym =
   | { k: 'buffer'; buf: number; t: ElemType; isConst: boolean }
   | { k: 'shared'; arr: number; t: ElemType; dims: number[] };
 
-type LValue =
-  | { k: 'reg'; reg: number; t: ValType; name: string }
-  | { k: 'mem'; space: 'global' | 'shared'; buf: number; idx: V; t: ElemType; name: string };
+type RegTarget = { k: 'reg'; reg: number; t: ValType };
+type Memory = { k: 'mem'; space: 'global' | 'shared'; buf: number; t: ElemType };
+type MemTarget = Memory & { indices: Expr[]; dims?: number[] };
+type Target = RegTarget | MemTarget;
+type LValue = RegTarget | (Memory & { idx: V });
 
 type Term = { line: number; col: number } & (
   | { k: 'br'; to: number }
@@ -62,6 +66,12 @@ type MathEntry =
   | { k: 'math'; fn: MathFn }
   | { k: 'un'; fn: UnFn; type: 'float' | 'any' }
   | { k: 'bin'; fn: 'min' | 'max'; type: 'float' | 'any' };
+
+type Builtin =
+  | (MathEntry & { t: ExprType })
+  | { k: 'bar' | 'syncwarp'; t: null }
+  | { k: 'atom'; fn: AtomFn; target: MemTarget; t: ElemType }
+  | { k: 'shfl'; mode: ShflMode; width: number; t: ExprType };
 
 const MATH: Record<string, MathEntry> = {
   expf: { k: 'math', fn: 'exp' },
@@ -131,7 +141,26 @@ const ARITH: Partial<Record<BinaryOp, BinFn>> = {
 const COMPARISON: Record<string, true> = { '<': true, '<=': true, '>': true, '>=': true, '==': true, '!=': true };
 const BITWISE: Record<string, true> = { '&': true, '|': true, '^': true, '<<': true, '>>': true };
 
-const promote = (a: ValType, b: ValType): 'int' | 'float' => (a === 'float' || b === 'float' ? 'float' : 'int');
+const storageType = (t: ExprType): ValType => t === 'uint' ? 'int' : t;
+
+function promote(a: ExprType, b: ExprType): 'int' | 'uint' | 'float' {
+  if (a === 'float' || b === 'float') return 'float';
+  return a === 'uint' || b === 'uint' ? 'uint' : 'int';
+}
+
+function arithmeticType(op: BinaryOp, l: ExprType, r: ExprType, at: Loc): ExprType {
+  const t = promote(l, r);
+  if (t === 'float' && BITWISE[op]) throw new CompileError(`'${op}' needs int operands, not float`, at);
+  if (t === 'float' && op === '%') throw new CompileError(`'%' needs int operands; fmodf is not supported`, at);
+  // Shift counts never change the signedness of the left operand.
+  return op === '<<' || op === '>>' ? promote(l, 'int') : t;
+}
+
+function unaryType(e: Unary, operand: ExprType): ExprType {
+  if (e.op === '&') throw new CompileError(`'&' is only allowed for atomic targets, like atomicAdd(&out[i], v)`, e.loc);
+  if (e.op === '~' && operand === 'float') throw new CompileError(`'~' needs an int operand`, e.loc);
+  return e.op === '!' ? 'bool' : promote('int', operand);
+}
 
 function isMul(e: Expr): e is Extract<Expr, { k: 'binary' }> {
   return e.k === 'binary' && e.op === '*';
@@ -156,12 +185,14 @@ class Lowerer {
   private assigned = new Set<string>();
   /** Registers of variables that get reassigned, so other variables must copy them. */
   private mutableRegs = new Set<number>();
+  /** Locals declared without an initializer can be unwritten in any subset of lanes. */
+  private uninitializedRegs = new Set<number>();
 
   constructor(private readonly warnings: Diagnostic[]) {}
 
   lower(prog: Program, lines: number): KernelIR {
     for (const g of prog.consts) {
-      const value = this.tryConst(g.init);
+      const value = this.constValue(g.init, true);
       if (value === undefined) throw new CompileError(`'${g.name}' needs a compile-time value`, g.loc);
       if (this.globals.has(g.name)) throw new CompileError(`'${g.name}' is declared twice`, g.loc);
       this.globals.set(g.name, { k: 'const', value: this.constConvert(value, g.type), t: g.type, constexpr: true });
@@ -238,7 +269,7 @@ class Lowerer {
     return this.nregs++;
   }
 
-  private constReg(t: ValType, value: number): number {
+  private constReg(t: ExprType, value: number): number {
     const key = `${t === 'float' ? 'f' : 'i'}${Object.is(value, -0) ? '-0' : value}`;
     let reg = this.constRegs.get(key);
     if (reg === undefined) {
@@ -253,8 +284,17 @@ class Lowerer {
     return v.reg !== undefined ? v.reg : this.constReg(v.t, v.c);
   }
 
+  private localValue(t: ValType, reg: number, at: Loc): V {
+    return this.uninitializedRegs.has(reg) ? { t, reg, read: at } : { t, reg };
+  }
+
+  /** If folding removes the consuming instruction, the source read must still happen. */
+  private discard(v: V): void {
+    if (v.reg !== undefined && v.read) this.emit({ op: 'check', reg: v.reg, ...v.read });
+  }
+
   private into(v: V, dst: number, at: Loc): void {
-    if (v.reg === dst) return;
+    if (v.reg === dst) return this.discard(v);
     this.emit({ op: 'mov', dst, a: this.reg(v), ...at });
   }
 
@@ -270,6 +310,14 @@ class Lowerer {
     const b = BUILTIN_CONSTS[name];
     if (b && Object.hasOwn(BUILTIN_CONSTS, name)) return { k: 'const', ...b };
     return undefined;
+  }
+
+  private scalar(e: Extract<Expr, { k: 'name' }>) {
+    const s = this.lookup(e.name);
+    if (!s) throw this.undeclared(e.name, e.loc);
+    if (s.k === 'buffer') throw new CompileError(`'${e.name}' is a pointer; read an element with ${e.name}[i]`, e.loc);
+    if (s.k === 'shared' && s.dims.length) throw new CompileError(`'${e.name}' is an array; index it like ${e.name}[i]`, e.loc);
+    return s;
   }
 
   private undeclared(name: string, loc: Loc): CompileError {
@@ -291,85 +339,76 @@ class Lowerer {
     else if (sym.k === 'const') this.vars.push({ name, type: sym.t, value: sym.value });
   }
 
-  private special(obj: string, prop: string, loc: Loc): V {
+  private specialName(obj: string, prop: string, loc: Loc): Special {
     if (!Object.hasOwn(SPECIAL_OBJECTS, obj)) {
       if (this.lookup(obj)) throw new CompileError(`'${obj}' has no fields; only threadIdx, blockIdx, blockDim and gridDim do`, loc);
       throw this.undeclared(obj, loc);
     }
     if (prop !== 'x' && prop !== 'y' && prop !== 'z') throw new CompileError(`${obj} has fields .x, .y and .z, not .${prop}`, loc);
-    const which = `${obj}.${prop}` as Special;
+    return `${obj}.${prop}` as Special;
+  }
+
+  private special(which: Special): V {
     let reg = this.specialRegs.get(which);
     if (reg === undefined) {
       reg = this.newReg();
       this.specialRegs.set(which, reg);
     }
-    return { t: 'int', reg, u: true };
+    return { t: 'uint', reg };
   }
 
   // ---- constants ----
 
-  private constConvert(value: number, to: ValType): number {
-    if (to === 'float') return Math.fround(value);
-    if (to === 'bool') return value !== 0 ? 1 : 0;
-    return Number.isInteger(value) ? value | 0 : cvtOp('f2i', value);
+  private constConvert(v: Constant, to: ExprType): number {
+    if (v.t === to) return v.c;
+    if (to === 'float') return cvtOp(v.t === 'uint' ? 'u2f' : 'i2f', v.c);
+    if (to === 'bool') return cvtOp('tobool', v.c);
+    return v.t === 'float' ? cvtOp('f2i', v.c) : v.c;
   }
 
-  /** Inside tryConst: only accept what C++ calls a constant expression. */
-  private strict = false;
-
-  /** Evaluate a C++ constant expression, or undefined if it is not one. */
-  private tryConst(e: Expr): number | undefined {
-    this.strict = true;
-    try {
-      return this.constValue(e)?.c;
-    } finally {
-      this.strict = false;
-    }
+  private constInt(e: Expr): number | undefined {
+    const v = this.constValue(e, true);
+    if (!v || v.t === 'float') return undefined;
+    return v.t === 'uint' ? v.c >>> 0 : v.c;
   }
 
-  private constValue(e: Expr): { t: ValType; c: number } | undefined {
+  /** Strict contexts (e.g. array bounds) cannot use locals folded only as an optimization. */
+  private constValue(e: Expr, strict = false): Constant | undefined {
     switch (e.k) {
       case 'num':
-        return { t: e.float ? 'float' : 'int', c: e.value };
+        return { t: this.typeOf(e), c: e.value };
       case 'bool':
         return { t: 'bool', c: e.value ? 1 : 0 };
       case 'name': {
         const s = this.lookup(e.name);
-        return s?.k === 'const' && (s.constexpr || !this.strict) ? { t: s.t, c: s.value } : undefined;
+        return s?.k === 'const' && (s.constexpr || !strict) ? { t: s.t, c: s.value } : undefined;
       }
       case 'unary': {
-        const v = this.constValue(e.e);
-        if (!v) return undefined;
-        if (e.op === '-') return { t: v.t === 'bool' ? 'int' : v.t, c: unOp('neg', v.t === 'float', v.c) };
-        if (e.op === '+') return { t: v.t === 'bool' ? 'int' : v.t, c: v.c };
-        if (e.op === '!') return { t: 'bool', c: v.c === 0 ? 1 : 0 };
-        if (e.op === '~' && v.t !== 'float') return { t: 'int', c: ~v.c };
-        return undefined;
+        const v = this.constValue(e.e, strict);
+        return v ? this.unary(e, v) : undefined;
       }
       case 'binary': {
-        const l = this.constValue(e.l);
-        const r = this.constValue(e.r);
-        if (!l || !r) return undefined;
-        if (e.op === '&&') return { t: 'bool', c: l.c !== 0 && r.c !== 0 ? 1 : 0 };
-        if (e.op === '||') return { t: 'bool', c: l.c !== 0 || r.c !== 0 ? 1 : 0 };
-        const t = promote(l.t, r.t);
-        if (t === 'float' && (BITWISE[e.op] || e.op === '%')) return undefined;
-        try {
-          const c = binOp(ARITH[e.op]!, t === 'float', this.constConvert(l.c, t), this.constConvert(r.c, t));
-          return { t: COMPARISON[e.op] ? 'bool' : t, c };
-        } catch (err) {
-          if (err instanceof DivideByZero) throw new CompileError('division by zero', e.loc);
-          throw err;
+        const l = this.constValue(e.l, strict);
+        if (!l) return undefined;
+        if ((e.op === '&&' && l.c === 0) || (e.op === '||' && l.c !== 0)) {
+          this.typeOf(e.r);
+          return { t: 'bool', c: e.op === '||' ? 1 : 0 };
         }
+        const r = this.constValue(e.r, strict);
+        if (!r) return undefined;
+        if (e.op === '&&' || e.op === '||') return { t: 'bool', c: this.constConvert(r, 'bool') };
+        return this.arith(e.op, l, r, e.loc);
       }
       case 'cast': {
-        const v = this.constValue(e.e);
-        return v ? { t: e.to, c: this.constConvert(v.c, e.to) } : undefined;
+        const v = this.constValue(e.e, strict);
+        return v ? { t: e.to, c: this.constConvert(v, e.to) } : undefined;
       }
       case 'cond': {
-        const c = this.constValue(e.c);
+        const t = this.typeOf(e);
+        const c = this.constValue(e.c, strict);
         if (!c) return undefined;
-        return this.constValue(c.c !== 0 ? e.t : e.f);
+        const v = this.constValue(c.c !== 0 ? e.t : e.f, strict);
+        return v ? { t, c: this.constConvert(v, t) } : undefined;
       }
       default:
         return undefined;
@@ -378,20 +417,14 @@ class Lowerer {
 
   // ---- conversions ----
 
-  private convert(v: V, to: ValType, at: Loc, dst?: number): V {
+  private convert(v: V, to: ExprType, at: Loc, dst?: number): V {
     if (v.t === to) return v;
-    if (v.c !== undefined) return { t: to, c: this.constConvert(v.c, to) };
-    if (to === 'int' && v.t === 'bool') return { t: 'int', reg: v.reg };
-    const fn = to === 'float' ? (v.u ? 'u2f' : 'i2f') : to === 'int' ? 'f2i' : 'tobool';
+    if (v.c !== undefined) return { t: to, c: this.constConvert(v, to) };
+    if (storageType(to) === 'int' && v.t !== 'float') return { ...v, t: to };
+    const fn = to === 'float' ? (v.t === 'uint' ? 'u2f' : 'i2f') : to === 'bool' ? 'tobool' : 'f2i';
     const out = dst ?? this.newReg();
     this.emit({ op: 'cvt', fn, dst: out, a: v.reg, ...at });
     return { t: to, reg: out };
-  }
-
-  private intIndex(e: Expr): V {
-    const v = this.value(e);
-    if (v.t === 'float') throw new CompileError('array index must be an int, not a float', e.loc);
-    return v.t === 'bool' ? { ...v, t: 'int' } : v;
   }
 
   // ---- statements ----
@@ -500,9 +533,9 @@ class Lowerer {
         if (s.type === 'bool') throw new CompileError('__shared__ bool is not supported; use int', d.loc);
         if (d.init) throw new CompileError('a __shared__ variable cannot have an initializer', d.loc);
         const dims = d.dims.map((e) => {
-          const n = this.tryConst(e);
-          if (n === undefined) throw new CompileError('__shared__ array sizes must be compile-time constants', e.loc);
-          if (!Number.isInteger(n) || n <= 0) throw new CompileError(`array size must be a positive integer, got ${n}`, e.loc);
+          const n = this.constInt(e);
+          if (n === undefined) throw new CompileError('__shared__ array sizes must be compile-time integer constants', e.loc);
+          if (n <= 0) throw new CompileError(`array size must be a positive integer, got ${n}`, e.loc);
           return n;
         });
         const size = dims.reduce((a, b) => a * b, 1);
@@ -518,7 +551,7 @@ class Lowerer {
       }
       if (s.isConst) {
         if (!d.init) throw new CompileError(`const '${d.name}' needs a value`, d.loc);
-        const c = this.tryConst(d.init);
+        const c = this.constValue(d.init, true);
         if (c !== undefined) {
           this.declare(d.name, { k: 'const', value: this.constConvert(c, s.type), t: s.type, constexpr: true }, d.loc);
           continue;
@@ -532,6 +565,7 @@ class Lowerer {
           continue;
         }
         if (!this.mutableRegs.has(v.reg)) {
+          this.discard(v);
           this.declare(d.name, { k: 'var', reg: v.reg, t: s.type, isConst: s.isConst }, d.loc);
           continue;
         }
@@ -545,6 +579,10 @@ class Lowerer {
       if (d.init) {
         const v = this.convert(this.value(d.init, reg), s.type, d.loc, reg);
         this.into(v, reg, d.loc);
+      } else {
+        this.uninitializedRegs.add(reg);
+        // Fresh warp registers start unwritten. Only a loop can revisit a declaration.
+        if (this.loops.length) this.emit({ op: 'clear', reg, ...d.loc });
       }
       this.declare(d.name, { k: 'var', reg, t: s.type, isConst: s.isConst }, d.loc);
     }
@@ -559,8 +597,12 @@ class Lowerer {
     const init = s.init;
     if (init?.k !== 'decl' || init.shared || init.decls.length !== 1) return undefined;
     const d = init.decls[0];
-    const c = d.init ? this.constValue(d.init)?.c : undefined;
+    const c = d.init ? this.constValue(d.init) : undefined;
     if (c === undefined) return undefined;
+    // Don't replace a writable counter with a constant while checking a conditional arm.
+    let writesCounter = false;
+    visitAssigned(s.cond, (name) => { if (name === d.name) writesCounter = true; });
+    if (writesCounter) return undefined;
     const value = this.constConvert(c, init.type);
     const probe = new Map<string, Sym>([[d.name, { k: 'const', value, t: init.type, constexpr: false }]]);
     this.scopes.push(probe);
@@ -579,19 +621,15 @@ class Lowerer {
       this.call(e);
       return;
     }
-    this.value(e);
+    const v = this.value(e);
+    // A bare name doesn't fetch a value; an assignment already consumes its RHS.
+    if (e.k !== 'name' && e.k !== 'assign') this.discard(v);
   }
 
   /** Branch to `t` if `e` is true, else to `f`. */
   private cond(e: Expr, t: number, f: number): void {
-    if (e.k === 'binary' && (e.op === '&&' || e.op === '||') && !this.isSimple(e.r)) {
-      const mid = this.newBlock();
-      if (e.op === '&&') this.cond(e.l, mid.id, f);
-      else this.cond(e.l, t, mid.id);
-      this.place(mid, e.r.loc);
-      this.cond(e.r, t, f);
-      return;
-    }
+    // logical() rejoins lanes that skipped the RHS before this branch.
+    // Jumping straight into the body would split a uniform barrier in two.
     if (e.k === 'unary' && e.op === '!') {
       this.cond(e.e, f, t);
       return;
@@ -613,14 +651,14 @@ class Lowerer {
         return true;
       case 'name': {
         const s = this.lookup(e.name);
-        return s?.k === 'var' || s?.k === 'const';
+        return s?.k === 'const' || (s?.k === 'var' && !this.uninitializedRegs.has(s.reg));
       }
       case 'unary':
         return e.op !== '&' && this.isSimple(e.e);
       case 'cast':
         return this.isSimple(e.e);
       case 'binary':
-        return e.op !== '/' && e.op !== '%' && this.isSimple(e.l) && this.isSimple(e.r);
+        return e.op !== '/' && e.op !== '%' && e.op !== '<<' && e.op !== '>>' && this.isSimple(e.l) && this.isSimple(e.r);
       default:
         return false;
     }
@@ -638,33 +676,22 @@ class Lowerer {
   private expr(e: Expr, dst?: number): V | null {
     switch (e.k) {
       case 'num':
-        return { t: e.float ? 'float' : 'int', c: e.value };
       case 'bool':
-        return { t: 'bool', c: e.value ? 1 : 0 };
+        return this.constValue(e)!;
       case 'name': {
-        const s = this.lookup(e.name);
-        if (!s) throw this.undeclared(e.name, e.loc);
-        switch (s.k) {
-          case 'var':
-            return { t: s.t, reg: s.reg };
-          case 'const':
-            return { t: s.t, c: s.value };
-          case 'buffer':
-            throw new CompileError(`'${e.name}' is a pointer; read an element with ${e.name}[i]`, e.loc);
-          case 'shared':
-            if (s.dims.length) throw new CompileError(`'${e.name}' is an array; index it like ${e.name}[i]`, e.loc);
-            return this.load(this.lvalue(e), e.loc, dst);
-        }
-        break;
+        const s = this.scalar(e);
+        if (s.k === 'var') return this.localValue(s.t, s.reg, e.loc);
+        if (s.k === 'const') return { t: s.t, c: s.value };
+        return this.load({ k: 'mem', space: 'shared', buf: s.arr, t: s.t, idx: { t: 'int', c: 0 } }, e.loc, dst);
       }
       case 'member':
-        return this.special(e.obj, e.prop, e.loc);
+        return this.special(this.specialName(e.obj, e.prop, e.loc));
       case 'index':
-        return this.load(this.lvalue(e), e.loc, dst);
+        return this.load(this.lvalue(this.target(e, false)), e.loc, dst);
       case 'call':
         return this.call(e, dst);
       case 'unary':
-        return this.unary(e, dst);
+        return this.unary(e, this.value(e.e), dst);
       case 'incdec':
         return this.incdec(e);
       case 'binary':
@@ -676,36 +703,18 @@ class Lowerer {
       case 'cast':
         return this.convert(this.value(e.e), e.to, e.loc, dst);
     }
-    return null;
   }
 
-  private unary(e: Extract<Expr, { k: 'unary' }>, dst?: number): V {
-    if (e.op === '&') {
-      throw new CompileError(`'&' is only allowed for atomic targets, like atomicAdd(&out[i], v)`, e.loc);
-    }
-    const v = this.value(e.e);
-    const t: ValType = v.t === 'bool' ? 'int' : v.t;
-    let fn: UnFn;
-    let rt: ValType = t;
-    switch (e.op) {
-      case '+':
-        return { ...v, t } as V;
-      case '-':
-        fn = 'neg';
-        break;
-      case '!':
-        fn = 'not';
-        rt = 'bool';
-        break;
-      case '~':
-        if (t === 'float') throw new CompileError(`'~' needs an int operand`, e.loc);
-        fn = 'bnot';
-        break;
-    }
-    if (v.c !== undefined) return { t: rt, c: unOp(fn, t === 'float', v.c) };
+  private unary(e: Unary, v: Constant): Constant;
+  private unary(e: Unary, v: V, dst?: number): V;
+  private unary(e: Unary, v: V, dst?: number): V {
+    const t = unaryType(e, v.t);
+    if (e.op === '+') return v.t === t ? v : { ...v, t };
+    const fn = e.op === '-' ? 'neg' : e.op === '!' ? 'not' : 'bnot';
+    if (v.c !== undefined) return { t, c: unOp(fn, v.t === 'float', v.c) };
     const out = dst ?? this.newReg();
-    this.emit({ op: 'un', fn, float: t === 'float', dst: out, a: v.reg, ...e.loc });
-    return { t: rt, reg: out, u: rt === 'int' && v.u };
+    this.emit({ op: 'un', fn, float: v.t === 'float', dst: out, a: v.reg, ...e.loc });
+    return { t, reg: out };
   }
 
   private binary(e: Extract<Expr, { k: 'binary' }>, dst?: number): V {
@@ -713,73 +722,79 @@ class Lowerer {
     if (e.op === '+' && (isMul(e.l) || isMul(e.r))) {
       const prod = isMul(e.l) ? e.l : (e.r as Extract<Expr, { k: 'binary' }>);
       const other = prod === e.l ? e.r : e.l;
-      return this.mulAdd(prod, () => this.value(other), e.loc, dst);
+      return this.mulAdd(this.value(prod.l), this.value(prod.r), this.value(other), prod.loc, e.loc, dst);
     }
-    const l = this.value(e.l);
+    let l = this.value(e.l);
+    if (e.op === '<<' || e.op === '>>') l = this.capture(l, e.r);
     const r = this.value(e.r);
     return this.arith(e.op, l, r, e.loc, dst);
   }
 
   /** `a*b + c`, fused into one mad instruction when the types allow it. */
-  private mulAdd(prod: Extract<Expr, { k: 'binary' }>, addend: () => V, at: Loc, dst?: number): V {
-    const a = this.value(prod.l);
-    const b = this.value(prod.r);
-    const c = addend();
+  private mulAdd(a: V, b: V, c: V, mulAt: Loc, at: Loc, dst?: number): V {
     const pt = promote(a.t, b.t);
     const t = promote(pt, c.t);
-    if (pt !== t || (a.c !== undefined && b.c !== undefined)) {
-      return this.arith('+', this.arith('*', a, b, prod.loc), c, at, dst);
+    if (storageType(pt) !== storageType(t) || (a.c !== undefined && b.c !== undefined)) {
+      return this.arith('+', this.arith('*', a, b, mulAt), c, at, dst);
     }
     const ac = this.convert(a, t, at);
     const bc = this.convert(b, t, at);
     const cc = this.convert(c, t, at);
-    if (ac.c === 0 || bc.c === 0) return cc;
-    if (cc.c === 0 && t === 'int') return this.arith('*', ac, bc, at, dst);
+    // A floating zero product can be NaN (0 * infinity) or carry a sign.
+    if (t !== 'float') {
+      if (ac.c === 0 || bc.c === 0) {
+        this.discard(ac.c === 0 ? bc : ac);
+        return cc;
+      }
+      if (cc.c === 0) return this.arith('*', ac, bc, at, dst);
+    }
     const out = dst ?? this.newReg();
     this.emit({ op: 'mad', float: t === 'float', dst: out, a: this.reg(ac), b: this.reg(bc), c: this.reg(cc), ...at });
-    return { t, reg: out, u: t === 'int' && (ac.u || bc.u || cc.u) };
+    return { t, reg: out };
   }
 
+  private arith(op: BinaryOp, l: Constant, r: Constant, at: Loc): Constant;
+  private arith(op: BinaryOp, l: V, r: V, at: Loc, dst?: number): V;
   private arith(op: BinaryOp, l: V, r: V, at: Loc, dst?: number): V {
     const fn = ARITH[op]!;
-    const t = promote(l.t, r.t);
-    if (t === 'float' && BITWISE[op]) throw new CompileError(`'${op}' needs int operands, not float`, at);
-    if (t === 'float' && op === '%') throw new CompileError(`'%' needs int operands; fmodf is not supported`, at);
+    const t = arithmeticType(op, l.t, r.t, at);
+    // Convert before simplifying: even x + 0u changes the type of a signed x.
     const a = this.convert(l, t, at);
     const b = this.convert(r, t, at);
-    const rt: ValType = COMPARISON[op] ? 'bool' : t;
-    // C converts both sides to unsigned when either is, except that a shift takes the type of its left side.
-    const uns = t === 'int' && (fn === 'shl' || fn === 'shr' ? !!a.u : !!(a.u || b.u));
-    if (uns && COMPARISON[op]) this.unsignedZero(fn, a, b, at);
+    const rt = COMPARISON[op] ? 'bool' : t;
     if (a.c !== undefined && b.c !== undefined) {
       try {
-        return { t: rt, c: binOp(fn, t === 'float', a.c, b.c) };
+        return { t: rt, c: binOp(fn, t === 'float', a.c, b.c, t === 'uint') };
       } catch (err) {
         if (err instanceof DivideByZero) throw new CompileError('division by zero', at);
+        if (err instanceof InvalidShift) throw new CompileError(err.message, at);
         throw err;
       }
     }
-    if (t === 'int' && (fn === 'div' || fn === 'rem') && b.c === 0) throw new CompileError('division by zero', at);
-    if (b.c === 0 && (fn === 'add' || fn === 'sub' || fn === 'or' || fn === 'xor' || fn === 'shl' || fn === 'shr')) return a;
-    if (a.c === 0 && (fn === 'add' || fn === 'or' || fn === 'xor')) return b;
+    if (t === 'uint' && COMPARISON[op]) this.unsignedZero(fn, a, b, at);
+    if (t !== 'float') {
+      if ((fn === 'div' || fn === 'rem') && b.c === 0) throw new CompileError('division by zero', at);
+      if (b.c === 0 && (fn === 'add' || fn === 'sub' || fn === 'or' || fn === 'xor' || fn === 'shl' || fn === 'shr')) return a;
+      if (a.c === 0 && (fn === 'add' || fn === 'or' || fn === 'xor')) return b;
+    }
     if (b.c === 1 && (fn === 'mul' || fn === 'div')) return a;
     if (a.c === 1 && fn === 'mul') return b;
     const out = dst ?? this.newReg();
     const ins: Extract<Instr, { op: 'bin' }> = { op: 'bin', fn, float: t === 'float', dst: out, a: this.reg(a), b: this.reg(b), ...at };
-    if (uns) ins.unsigned = true;
+    if (t === 'uint') ins.unsigned = true;
     this.emit(ins);
-    return { t: rt, reg: out, u: rt === 'int' && uns };
+    return { t: rt, reg: out };
   }
 
   /** Warn where nvcc would: an unsigned value compared with 0 in a way that always or never holds. */
   private unsignedZero(fn: BinFn, a: V, b: V, at: Loc): void {
     let always: boolean | undefined;
-    if (b.c === 0 && a.u) always = fn === 'ge' ? true : fn === 'lt' ? false : undefined;
-    else if (a.c === 0 && b.u) always = fn === 'le' ? true : fn === 'gt' ? false : undefined;
+    if (b.c === 0) always = fn === 'ge' ? true : fn === 'lt' ? false : undefined;
+    else if (a.c === 0) always = fn === 'le' ? true : fn === 'gt' ? false : undefined;
     if (always === undefined) return;
     this.warnings.push({
       severity: 'warning',
-      message: `this comparison is always ${always} in CUDA, because anything computed from threadIdx, blockIdx, blockDim or gridDim is unsigned, so store the value in an int first`,
+      message: `this comparison is always ${always} in CUDA, because it compares an unsigned value with zero. Use signed int operands to test for negative values.`,
       line: at.line,
       col: at.col,
     });
@@ -801,8 +816,9 @@ class Lowerer {
         return l.c ? l : r;
       }
       if (r.c !== undefined) {
-        if (e.op === '&&') return r.c ? l : r;
-        return r.c ? r : l;
+        if (e.op === '&&' ? r.c !== 0 : r.c === 0) return l;
+        this.discard(l);
+        return r;
       }
       const out = this.newReg();
       this.emit({ op: 'bin', fn: e.op === '&&' ? 'and' : 'or', float: false, dst: out, a: l.reg, b: r.reg, ...e.loc });
@@ -821,9 +837,12 @@ class Lowerer {
   }
 
   private ternary(e: Extract<Expr, { k: 'cond' }>, dst?: number): V {
-    const c = this.constValue(e.c);
-    if (c) return this.value(c.c !== 0 ? e.t : e.f, dst);
     const t = this.typeOf(e);
+    const c = this.constValue(e.c);
+    if (c) {
+      const selected = c.c !== 0 ? e.t : e.f;
+      return this.convert(this.value(selected, dst), t, selected.loc, dst);
+    }
     const out = dst ?? this.newReg();
     const tb = this.newBlock();
     const fb = this.newBlock();
@@ -837,74 +856,67 @@ class Lowerer {
     const fv = this.convert(this.value(e.f, out), t, e.f.loc, out);
     this.into(fv, out, e.f.loc);
     this.place(end, e.loc);
-    return { t, reg: out, u: t === 'int' && (tv.u || fv.u) };
+    return { t, reg: out };
   }
 
-  /** Static type of an expression, without emitting code. */
-  private typeOf(e: Expr): ValType {
+  /** Check all operands, including discarded arms, without evaluating them or emitting code. */
+  private typeOf(e: Expr): ExprType {
     switch (e.k) {
       case 'num':
-        return e.float ? 'float' : 'int';
+        return e.float ? 'float' : e.unsigned ? 'uint' : 'int';
       case 'bool':
         return 'bool';
-      case 'name': {
-        const s = this.lookup(e.name);
-        if (!s) throw this.undeclared(e.name, e.loc);
-        return s.t;
-      }
+      case 'name':
+        return this.scalar(e).t;
       case 'member':
-        return 'int';
-      case 'index': {
-        let b: Expr = e;
-        while (b.k === 'index') b = b.base;
-        if (b.k !== 'name') throw new CompileError('only arrays can be indexed', e.loc);
-        const s = this.lookup(b.name);
-        if (!s) throw this.undeclared(b.name, b.loc);
-        return s.t;
-      }
+        this.specialName(e.obj, e.prop, e.loc);
+        return 'uint';
+      case 'index':
+        return this.target(e, false).t;
       case 'call': {
-        const m = MATH[e.callee];
-        if (m && Object.hasOwn(MATH, e.callee)) {
-          if (m.k === 'math' || m.type === 'float') return 'float';
-          return e.args.reduce<ValType>((t, a) => promote(t, this.typeOf(a)), 'int');
-        }
-        if (Object.hasOwn(SHUFFLES, e.callee) && e.args[1]) return promote('int', this.typeOf(e.args[1]));
-        if (Object.hasOwn(ATOMICS, e.callee) && e.args[0]) {
-          const a = e.args[0];
-          return this.typeOf(a.k === 'unary' && a.op === '&' ? a.e : a);
-        }
-        return 'int';
+        const { t } = this.builtin(e);
+        if (t === null) throw new CompileError(`${e.callee}() does not return a value`, e.loc);
+        return t;
       }
       case 'unary':
-        if (e.op === '!') return 'bool';
-        return promote('int', this.typeOf(e.e));
+        return unaryType(e, this.typeOf(e.e));
       case 'incdec':
-        return this.typeOf(e.e);
-      case 'binary':
+        return this.incdecTarget(e).t;
+      case 'binary': {
+        const l = this.typeOf(e.l);
+        const r = this.typeOf(e.r);
         if (e.op === '&&' || e.op === '||' || COMPARISON[e.op]) return 'bool';
-        return promote(this.typeOf(e.l), this.typeOf(e.r));
-      case 'assign':
-        return this.typeOf(e.l);
+        return arithmeticType(e.op, l, r, e.loc);
+      }
+      case 'assign': {
+        const t = this.target(e.l, true).t;
+        const r = this.typeOf(e.r);
+        if (e.op !== '=') arithmeticType(e.op.slice(0, -1) as BinaryOp, t, r, e.loc);
+        return t;
+      }
       case 'cond': {
+        this.typeOf(e.c);
         const a = this.typeOf(e.t);
         const b = this.typeOf(e.f);
-        return a === 'bool' && b === 'bool' ? 'bool' : promote(a, b);
+        return a === b ? a : promote(a, b);
       }
       case 'cast':
+        this.typeOf(e.e);
         return e.to;
     }
   }
 
-  private lvalue(e: Expr): LValue {
+  /** Resolve the destination statically. Index expressions run later, once, at the access. */
+  private target(e: Expr, write: boolean): Target {
     if (e.k === 'name') {
       const s = this.lookup(e.name);
       if (!s) throw this.undeclared(e.name, e.loc);
       if (s.k === 'var') {
         if (s.isConst) throw new CompileError(`'${e.name}' is const`, e.loc);
-        return { k: 'reg', reg: s.reg, t: s.t, name: e.name };
+        return { k: 'reg', reg: s.reg, t: s.t };
       }
       if (s.k === 'shared' && s.dims.length === 0) {
-        return { k: 'mem', space: 'shared', buf: s.arr, idx: { t: 'int', c: 0 }, t: s.t, name: e.name };
+        return { k: 'mem', space: 'shared', buf: s.arr, indices: [], t: s.t };
       }
       if (s.k === 'const') throw new CompileError(`'${e.name}' is a constant`, e.loc);
       if (s.k === 'buffer') throw new CompileError(`cannot assign to the pointer '${e.name}'; write ${e.name}[i] = ...`, e.loc);
@@ -922,23 +934,45 @@ class Lowerer {
       if (!s) throw this.undeclared(b.name, b.loc);
       if (s.k === 'buffer') {
         if (indices.length !== 1) throw new CompileError(`'${b.name}' is a flat array; use one index like ${b.name}[row * width + col]`, e.loc);
-        return { k: 'mem', space: 'global', buf: s.buf, idx: this.intIndex(indices[0]), t: s.t, name: b.name };
+        return this.bufferTarget(s, b.name, indices, write, e.loc);
       }
       if (s.k === 'shared') {
         if (indices.length !== s.dims.length) {
           throw new CompileError(`'${b.name}' has ${s.dims.length} dimension${s.dims.length === 1 ? '' : 's'}, got ${indices.length} index${indices.length === 1 ? '' : 'es'}`, e.loc);
         }
-        let flat = this.intIndex(indices[0]);
-        for (let j = 1; j < indices.length; j++) {
-          const next = this.intIndex(indices[j]);
-          flat = this.imad(flat, s.dims[j], next, indices[j].loc);
-        }
-        return { k: 'mem', space: 'shared', buf: s.arr, idx: flat, t: s.t, name: b.name };
+        for (const i of indices) this.checkIndex(i);
+        return { k: 'mem', space: 'shared', buf: s.arr, indices, dims: s.dims, t: s.t };
       }
       throw new CompileError(`'${b.name}' is not an array`, b.loc);
     }
     if (e.k === 'member') throw new CompileError(`${e.obj}.${e.prop} is read-only`, e.loc);
     throw new CompileError('this expression cannot be assigned to', e.loc);
+  }
+
+  private bufferTarget(s: Extract<Sym, { k: 'buffer' }>, name: string, indices: Expr[], write: boolean, at: Loc): MemTarget {
+    if (write && s.isConst) throw new CompileError(`'${name}' is const and cannot be written`, at);
+    if (indices.length) this.checkIndex(indices[0]);
+    return { k: 'mem', space: 'global', buf: s.buf, indices, t: s.t };
+  }
+
+  private checkIndex(e: Expr): void {
+    if (this.typeOf(e) === 'float') throw new CompileError('array index must be an int, not a float', e.loc);
+  }
+
+  private index({ indices, dims }: MemTarget): V {
+    if (!indices.length) return { t: 'int', c: 0 };
+    let flat = this.value(indices[0]);
+    if (!dims) return flat;
+    for (let j = 1; j < indices.length; j++) {
+      flat = this.capture(flat, indices[j]);
+      flat = this.imad(flat, dims[j], this.value(indices[j]), indices[j].loc);
+    }
+    return flat;
+  }
+
+  private lvalue(target: Target): LValue {
+    if (target.k === 'reg') return target;
+    return { k: 'mem', space: target.space, buf: target.buf, t: target.t, idx: this.index(target) };
   }
 
   /** a * k + b for a row-major index, folding constants. */
@@ -951,7 +985,7 @@ class Lowerer {
   }
 
   private load(lv: LValue, at: Loc, dst?: number): V {
-    if (lv.k === 'reg') return { t: lv.t, reg: lv.reg };
+    if (lv.k === 'reg') return this.localValue(lv.t, lv.reg, at);
     const out = dst ?? this.newReg();
     this.emit({ op: 'ld', space: lv.space, buf: lv.buf, idx: this.reg(lv.idx), dst: out, ...at });
     return { t: lv.t, reg: out };
@@ -963,43 +997,55 @@ class Lowerer {
       this.into(cv, lv.reg, at);
       return { t: lv.t, reg: lv.reg };
     }
-    this.checkWritable(lv, at);
     this.emit({ op: 'st', space: lv.space, buf: lv.buf, idx: this.reg(lv.idx), val: this.reg(cv), ...at });
     return cv;
   }
 
-  private checkWritable(lv: LValue, at: Loc): void {
-    if (lv.k === 'mem' && lv.space === 'global') {
-      const p = this.params.find((x) => x.kind === 'buffer' && x.buf === lv.buf);
-      if (p && p.kind === 'buffer' && p.isConst) throw new CompileError(`'${lv.name}' is const and cannot be written`, at);
-    }
+  /** A folded result like `i + 0` can still refer to i's register. Save it only if the next expression writes it. */
+  private capture(v: V, next: Expr): V {
+    if (v.reg === undefined || !this.mutableRegs.has(v.reg)) return v;
+    let overwritten = false;
+    visitAssigned(next, (name) => {
+      const s = this.lookup(name);
+      if (s?.k === 'var' && s.reg === v.reg) overwritten = true;
+    });
+    if (!overwritten) return v;
+    const reg = this.newReg();
+    this.into(v, reg, next.loc);
+    return { t: v.t, reg };
   }
 
   private assign(e: Extract<Expr, { k: 'assign' }>): V {
-    const lv = this.lvalue(e.l);
-    if (e.op === '=') {
-      if (lv.k === 'reg') {
-        const v = this.value(e.r, lv.t === this.typeOf(e.r) ? lv.reg : undefined);
-        return this.store(lv, v, e.loc);
-      }
-      return this.store(lv, this.value(e.r), e.loc);
+    const target = this.target(e.l, true);
+    const op = e.op === '=' ? undefined : e.op.slice(0, -1) as BinaryOp;
+    let dst: number | undefined;
+    if (target.k === 'reg') {
+      const t = this.typeOf(e.r);
+      const result = op ? arithmeticType(op, target.t, t, e.loc) : t;
+      if (storageType(result) === target.t) dst = target.reg;
     }
-    this.checkWritable(lv, e.loc);
-    const op = e.op.slice(0, -1) as BinaryOp;
-    const old = this.load(lv, e.loc);
-    const resultType = promote(old.t, this.typeOf(e.r));
-    const dst = lv.k === 'reg' && resultType === lv.t ? lv.reg : undefined;
-    const res =
-      op === '+' && isMul(e.r)
-        ? this.mulAdd(e.r, () => old, e.loc, dst)
-        : this.arith(op, old, this.value(e.r), e.loc, dst);
+    // C++17 sequences the RHS before the destination, including its read for compound assignment.
+    if (op === '+' && isMul(e.r)) {
+      const a = this.capture(this.value(e.r.l), e.l);
+      const b = this.capture(this.value(e.r.r), e.l);
+      const lv = this.lvalue(target);
+      const res = this.mulAdd(a, b, this.load(lv, e.loc), e.r.loc, e.loc, dst);
+      return this.store(lv, res, e.loc);
+    }
+    const rhs = this.capture(this.value(e.r, op ? undefined : dst), e.l);
+    const lv = this.lvalue(target);
+    const res = op ? this.arith(op, this.load(lv, e.loc), rhs, e.loc, dst) : rhs;
     return this.store(lv, res, e.loc);
   }
 
+  private incdecTarget(e: Extract<Expr, { k: 'incdec' }>): Target {
+    const target = this.target(e.e, true);
+    if (target.t === 'bool') throw new CompileError(`'${e.op}' does not work on bool`, e.loc);
+    return target;
+  }
+
   private incdec(e: Extract<Expr, { k: 'incdec' }>): V {
-    const lv = this.lvalue(e.e);
-    if (lv.t === 'bool') throw new CompileError(`'${e.op}' does not work on bool`, e.loc);
-    this.checkWritable(lv, e.loc);
+    const lv = this.lvalue(this.incdecTarget(e));
     const one: V = { t: lv.t, c: 1 };
     const fn = e.op === '++' ? '+' : '-';
     const old = this.load(lv, e.loc);
@@ -1013,7 +1059,8 @@ class Lowerer {
     return e.prefix ? stored : saved;
   }
 
-  private call(e: Extract<Expr, { k: 'call' }>, dst?: number): V | null {
+  /** Resolve and check built-ins identically in evaluated and unevaluated expressions. */
+  private builtin(e: Call): Builtin {
     const name = e.callee;
     const args = e.args;
     const arity = (n: number, m = n) => {
@@ -1024,14 +1071,12 @@ class Lowerer {
     };
     if (name === '__syncthreads') {
       arity(0);
-      this.emit({ op: 'bar', ...e.loc });
-      return null;
+      return { k: 'bar', t: null };
     }
     if (name === '__syncwarp') {
       arity(0, 1);
-      if (args[0]) this.value(args[0]);
-      this.emit({ op: 'syncwarp', ...e.loc });
-      return null;
+      if (args[0]) this.checkMask(args[0]);
+      return { k: 'syncwarp', t: null };
     }
     if (Object.hasOwn(ATOMICS, name)) {
       arity(2);
@@ -1040,78 +1085,108 @@ class Lowerer {
       if (target.t === 'float' && (fn === 'max' || fn === 'min')) {
         throw new CompileError(`${name} works on int here, not float`, e.loc);
       }
-      this.checkWritable(target, e.loc);
-      const val = this.convert(this.value(args[1]), target.t, e.loc);
-      const out = dst ?? this.newReg();
-      this.emit({ op: 'atom', fn, space: target.space, buf: target.buf, idx: this.reg(target.idx), val: this.reg(val), dst: out, ...e.loc });
-      return { t: target.t, reg: out };
+      this.typeOf(args[1]);
+      return { k: 'atom', fn, target, t: target.t };
     }
     if (Object.hasOwn(SHUFFLES, name)) {
       arity(3, 4);
-      const mask = this.convert(this.value(args[0]), 'int', e.loc);
-      let val = this.value(args[1]);
-      if (val.t === 'bool') val = { ...val, t: 'int' } as V;
-      const arg = this.convert(this.value(args[2]), 'int', e.loc);
+      this.checkMask(args[0]);
+      const t = promote('int', this.typeOf(args[1]));
+      this.typeOf(args[2]);
       let width = 32;
       if (args[3]) {
-        const w = this.tryConst(args[3]);
+        const w = this.constInt(args[3]);
         if (w === undefined || ![1, 2, 4, 8, 16, 32].includes(w)) {
           throw new CompileError('shuffle width must be a constant power of two up to 32', args[3].loc);
         }
         width = w;
       }
-      const out = dst ?? this.newReg();
-      this.emit({ op: 'shfl', mode: SHUFFLES[name], dst: out, val: this.reg(val), arg: this.reg(arg), mask: this.reg(mask), width, ...e.loc });
-      return { t: val.t, reg: out, u: val.u };
+      return { k: 'shfl', mode: SHUFFLES[name], width, t };
     }
     if (Object.hasOwn(MATH, name)) {
       const m = MATH[name];
+      arity(m.k === 'bin' ? 2 : 1);
+      const a = this.typeOf(args[0]);
       if (m.k === 'bin') {
-        arity(2);
-        let a = this.value(args[0]);
-        let b = this.value(args[1]);
-        const t = m.type === 'float' ? 'float' : promote(a.t, b.t);
-        a = this.convert(a, t, e.loc);
-        b = this.convert(b, t, e.loc);
-        if (a.c !== undefined && b.c !== undefined) return { t, c: binOp(m.fn, t === 'float', a.c, b.c) };
-        const uns = t === 'int' && !!(a.u || b.u);
-        const out = dst ?? this.newReg();
-        const ins: Extract<Instr, { op: 'bin' }> = { op: 'bin', fn: m.fn, float: t === 'float', dst: out, a: this.reg(a), b: this.reg(b), ...e.loc };
-        if (uns) ins.unsigned = true;
-        this.emit(ins);
-        return { t, reg: out, u: uns };
+        const b = this.typeOf(args[1]);
+        return { ...m, t: m.type === 'float' ? 'float' : promote(a, b) };
       }
-      arity(1);
-      let a = this.value(args[0]);
-      const t: 'int' | 'float' = m.k === 'math' || m.type === 'float' ? 'float' : promote('int', a.t);
-      a = this.convert(a, t, e.loc);
+      const t = m.k === 'math' || m.type === 'float' ? 'float' : promote('int', a);
+      if (t === 'uint') throw new CompileError('abs() on unsigned values is not supported; cast to int first', e.loc);
+      return { ...m, t };
+    }
+    throw this.unknownCall(name, e.loc);
+  }
+
+  private checkMask(arg: Expr): void {
+    if (this.typeOf(arg) === 'float') throw new CompileError('warp masks must be integers; use 0xffffffff for all lanes', arg.loc);
+  }
+
+  private call(e: Call, dst?: number): V | null {
+    const m = this.builtin(e);
+    const { args } = e;
+    if (m.t === null) {
+      if (m.k === 'bar') this.emit({ op: 'bar', ...e.loc });
+      else {
+        const mask = args[0] ? this.reg(this.value(args[0])) : this.constReg('int', -1);
+        this.emit({ op: 'syncwarp', mask, ...e.loc });
+      }
+      return null;
+    }
+    const { t } = m;
+    if (m.k === 'atom') {
+      const { fn, target } = m;
+      const idx = this.capture(this.index(target), args[1]);
+      const val = this.convert(this.value(args[1]), t, e.loc);
       const out = dst ?? this.newReg();
-      if (m.k === 'math') this.emit({ op: 'math', fn: m.fn, dst: out, a: this.reg(a), ...e.loc });
-      else this.emit({ op: 'un', fn: m.fn, float: t === 'float', dst: out, a: this.reg(a), ...e.loc });
+      this.emit({ op: 'atom', fn, space: target.space, buf: target.buf, idx: this.reg(idx), val: this.reg(val), dst: out, ...e.loc });
       return { t, reg: out };
     }
-    if (this.lookup(name)) throw new CompileError(`'${name}' is not a function`, e.loc);
+    if (m.k === 'shfl') {
+      const mask = this.capture(this.capture(this.value(args[0]), args[1]), args[2]);
+      const val = this.capture(this.value(args[1]), args[2]);
+      const arg = this.convert(this.value(args[2]), 'int', e.loc);
+      const out = dst ?? this.newReg();
+      this.emit({ op: 'shfl', mode: m.mode, dst: out, val: this.reg(val), arg: this.reg(arg), mask: this.reg(mask), width: m.width, ...e.loc });
+      return { t, reg: out };
+    }
+    if (m.k === 'bin') {
+      const a = this.capture(this.convert(this.value(args[0]), t, e.loc), args[1]);
+      const b = this.convert(this.value(args[1]), t, e.loc);
+      if (a.c !== undefined && b.c !== undefined) return { t, c: binOp(m.fn, t === 'float', a.c, b.c, t === 'uint') };
+      const out = dst ?? this.newReg();
+      const ins: Extract<Instr, { op: 'bin' }> = { op: 'bin', fn: m.fn, float: t === 'float', dst: out, a: this.reg(a), b: this.reg(b), ...e.loc };
+      if (t === 'uint') ins.unsigned = true;
+      this.emit(ins);
+      return { t, reg: out };
+    }
+    const a = this.convert(this.value(args[0]), t, e.loc);
+    const out = dst ?? this.newReg();
+    if (m.k === 'math') this.emit({ op: 'math', fn: m.fn, dst: out, a: this.reg(a), ...e.loc });
+    else this.emit({ op: 'un', fn: m.fn, float: t === 'float', dst: out, a: this.reg(a), ...e.loc });
+    return { t, reg: out };
+  }
+
+  private unknownCall(name: string, at: Loc): CompileError {
+    if (this.lookup(name)) return new CompileError(`'${name}' is not a function`, at);
     const hint = suggest(name, KNOWN_CALLS);
-    throw new CompileError(`unknown function '${name}'${hint ? `; did you mean '${hint}'?` : ''}`, e.loc);
+    return new CompileError(`unknown function '${name}'${hint ? `; did you mean '${hint}'?` : ''}`, at);
   }
 
   /** The address argument of an atomic: &a[i], &s, a (element 0) or a + i. */
-  private atomicTarget(arg: Expr, name: string): Extract<LValue, { k: 'mem' }> {
-    let target: LValue | undefined;
-    if (arg.k === 'unary' && arg.op === '&') target = this.lvalue(arg.e);
-    else if (arg.k === 'name') {
-      const s = this.lookup(arg.name);
-      if (s?.k === 'buffer') target = { k: 'mem', space: 'global', buf: s.buf, idx: { t: 'int', c: 0 }, t: s.t, name: arg.name };
-    } else if (arg.k === 'binary' && arg.op === '+' && arg.l.k === 'name') {
-      const s = this.lookup(arg.l.name);
-      if (s?.k === 'buffer') {
-        target = { k: 'mem', space: 'global', buf: s.buf, idx: this.intIndex(arg.r), t: s.t, name: arg.l.name };
+  private atomicTarget(arg: Expr, name: string): MemTarget {
+    if (arg.k === 'unary' && arg.op === '&') {
+      const target = this.target(arg.e, true);
+      if (target.k === 'mem') return target;
+    } else {
+      const offset = arg.k === 'binary' && arg.op === '+' ? arg : undefined;
+      const base = offset ? offset.l : arg;
+      if (base.k === 'name') {
+        const s = this.lookup(base.name);
+        if (s?.k === 'buffer') return this.bufferTarget(s, base.name, offset ? [offset.r] : [], true, arg.loc);
       }
     }
-    if (!target || target.k !== 'mem') {
-      throw new CompileError(`${name} needs the address of an array element, like ${name}(&out[i], v)`, arg.loc);
-    }
-    return target;
+    throw new CompileError(`${name} needs the address of an array element, like ${name}(&out[i], v)`, arg.loc);
   }
 
   // ---- layout ----
@@ -1186,41 +1261,44 @@ class Lowerer {
   }
 }
 
+function visitAssigned(e: Expr, visit: (name: string) => void): void {
+  switch (e.k) {
+    case 'assign':
+      if (e.l.k === 'name') visit(e.l.name);
+      else visitAssigned(e.l, visit);
+      visitAssigned(e.r, visit);
+      break;
+    case 'incdec':
+      if (e.e.k === 'name') visit(e.e.name);
+      else visitAssigned(e.e, visit);
+      break;
+    case 'index':
+      visitAssigned(e.base, visit);
+      visitAssigned(e.index, visit);
+      break;
+    case 'call':
+      for (const arg of e.args) visitAssigned(arg, visit);
+      break;
+    case 'unary':
+    case 'cast':
+      visitAssigned(e.e, visit);
+      break;
+    case 'binary':
+      visitAssigned(e.l, visit);
+      visitAssigned(e.r, visit);
+      break;
+    case 'cond':
+      visitAssigned(e.c, visit);
+      visitAssigned(e.t, visit);
+      visitAssigned(e.f, visit);
+      break;
+  }
+}
+
 /** Collect the names of scalar variables that are assigned or incremented anywhere in `s`. */
 function collectAssigned(s: Stmt, out: Set<string>): void {
-  const expr = (e: Expr | undefined): void => {
-    if (!e) return;
-    switch (e.k) {
-      case 'assign':
-        if (e.l.k === 'name') out.add(e.l.name);
-        expr(e.l);
-        expr(e.r);
-        return;
-      case 'incdec':
-        if (e.e.k === 'name') out.add(e.e.name);
-        expr(e.e);
-        return;
-      case 'index':
-        expr(e.base);
-        expr(e.index);
-        return;
-      case 'call':
-        e.args.forEach(expr);
-        return;
-      case 'unary':
-      case 'cast':
-        expr(e.e);
-        return;
-      case 'binary':
-        expr(e.l);
-        expr(e.r);
-        return;
-      case 'cond':
-        expr(e.c);
-        expr(e.t);
-        expr(e.f);
-        return;
-    }
+  const expr = (e: Expr | undefined) => {
+    if (e) visitAssigned(e, (name) => out.add(name));
   };
   switch (s.k) {
     case 'block':
@@ -1254,18 +1332,6 @@ function collectAssigned(s: Stmt, out: Set<string>): void {
   }
 }
 
-/** Count lines that hold code: not blank, not only comments, braces or preprocessor includes. */
-export function countCodeLines(src: string): number {
-  const stripped = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/\/\/.*$/gm, '');
-  let n = 0;
-  for (const line of stripped.split('\n')) {
-    const t = line.trim();
-    if (!t || /^[{};\s]*$/.test(t) || /^#\s*(include|pragma)/.test(t)) continue;
-    n++;
-  }
-  return n;
-}
-
-export function lowerProgram(prog: Program, src: string, warnings: Diagnostic[]): KernelIR {
-  return new Lowerer(warnings).lower(prog, countCodeLines(src));
+export function lowerProgram(prog: Program, lines: number, warnings: Diagnostic[]): KernelIR {
+  return new Lowerer(warnings).lower(prog, lines);
 }

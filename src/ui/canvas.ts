@@ -71,9 +71,12 @@ export class Tooltip {
   show(text: string, x: number, y: number): void {
     this.el.textContent = text;
     this.el.hidden = false;
-    const r = this.el.getBoundingClientRect();
-    const left = Math.min(x + 14, window.innerWidth - r.width - 8);
-    this.el.style.transform = `translate(${left}px, ${y + 16}px)`;
+    const { width, height } = this.el.getBoundingClientRect();
+    const viewport = document.documentElement;
+    const left = Math.max(8, Math.min(x + 14, viewport.clientWidth - width - 8));
+    const bottom = viewport.clientHeight - height - 8;
+    const top = Math.max(8, y + 16 <= bottom ? y + 16 : y - height - 16);
+    this.el.style.transform = `translate(${left}px, ${top}px)`;
   }
   hide(): void {
     this.el.hidden = true;

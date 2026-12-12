@@ -6,7 +6,8 @@ export const basics: Level[] = [
   {
     id: 'map',
     title: 'Map',
-    text: 'Add 10 to every element of `a` and store the result in `out`. The launch `<<<1, 32>>>` starts one block of 32 threads, one per element, and each thread finds its element through `threadIdx.x`, so thread `i` handles `a[i]`.',
+    text: 'One block starts 32 threads. Thread `i` should read `a[i]`, add 10 and write `out[i]`. Run checks two arrays: the numbers 0 to 31, then half-integers that include negative values.',
+    checkData: { a: (r) => Math.floor(r() * 64) - 31.5 },
     params: [
       { kind: 'array', name: 'a', type: 'float', shape: [32], data: index },
       { kind: 'array', name: 'out', type: 'float', shape: [32], output: true },
@@ -145,7 +146,7 @@ export const basics: Level[] = [
     id: 'blocks-2d',
     title: 'Blocks 2D',
     text: 'Add 10 to every element of a 40×40 matrix, which a 3×3 grid of 16×16 blocks covers with some threads to spare.',
-    hint: 'A warp is 32 consecutive threads in x order, which here means two rows of 16. When `threadIdx.x` walks along a row of the matrix, the warp reads two runs of 64 bytes, or 4 sectors, but if you swap x and y the same warp touches 16 different rows.',
+    hint: 'Guard both coordinates. In block (0, 0), warp 0 spans two rows of 16 threads. If `threadIdx.x` picks the column, this warp reads two runs of 64 bytes (4 sectors). Swap x and y and it touches 16 rows (16 sectors). Try both in Warp atlas.',
     params: [
       { kind: 'array', name: 'a', type: 'float', shape: [40, 40], data: randInt(0, 100) },
       { kind: 'array', name: 'out', type: 'float', shape: [40, 40], output: true },

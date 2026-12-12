@@ -27,9 +27,6 @@ export interface Access {
   value: number;
 }
 
-/** Shared memory starts as garbage; the simulator fills it with these. */
-export const isGarbage = (v: number) => Number.isNaN(v) || v === -559038737;
-
 /**
  * Rebuilds memory contents and warp states at any step of a trace, moving
  * forward or backward through the write log.
@@ -39,7 +36,10 @@ export class Replay {
   readonly threads: number;
   readonly blocks: number;
   readonly global: Float64Array[];
-  readonly shared: Float64Array[];
+  private readonly shared: Float64Array[];
+  private readonly sharedWrites: Uint32Array[];
+  /** First most expensive completed memory instruction, or -1. */
+  readonly peakAccess: number = -1;
   private cursor = -1;
   private readonly warpSteps: Int32Array[];
   private readonly retSteps: { step: number; live: number }[][];
@@ -54,7 +54,9 @@ export class Replay {
     this.warpsPerBlock = Math.ceil(this.threads / 32);
     this.blocks = launch.grid.x * launch.grid.y;
     this.global = initial.map((a) => Float64Array.from(a));
-    this.shared = Array.from({ length: this.blocks }, () => new Float64Array(kernel.sharedWords).fill(NaN));
+    const sharedBlocks = kernel.sharedWords ? this.blocks : 0;
+    this.shared = Array.from({ length: sharedBlocks }, () => new Float64Array(kernel.sharedWords));
+    this.sharedWrites = Array.from({ length: sharedBlocks }, () => new Uint32Array(kernel.sharedWords));
     const nwarps = this.blocks * this.warpsPerBlock;
     const counts = new Int32Array(nwarps);
     for (let s = 0; s < trace.steps; s++) counts[trace.warp[s]]++;
@@ -65,6 +67,7 @@ export class Replay {
     for (let s = 0; s < trace.steps; s++) {
       const w = trace.warp[s];
       this.warpSteps[w][counts[w]++] = s;
+      if (trace.units[s] && (this.peakAccess < 0 || trace.cost[s] > trace.cost[this.peakAccess])) this.peakAccess = s;
       if (kernel.code[trace.pc[s]].op === 'ret') {
         live[w] &= ~trace.mask[s];
         this.retSteps[w].push({ step: s, live: live[w] >>> 0 });
@@ -91,34 +94,50 @@ export class Replay {
     return best;
   }
 
+  /** Skip arithmetic and unfinished instructions. Wrap so Next works just after Run. */
+  nextAccess(step: number, direction: 1 | -1): number {
+    if (this.peakAccess < 0) return -1;
+    const { steps, units } = this.trace;
+    if (step === -1 && direction === -1) step = 0;
+    do {
+      step = (step + direction + steps) % steps;
+    } while (!units[step]);
+    return step;
+  }
+
   /** Bring memory to the state right after step `s` (-1 for the initial state). */
   seek(s: number): void {
     const t = this.trace;
     while (this.cursor < s) {
       const k = ++this.cursor;
-      for (let a = t.accStart[k]; a < t.accStart[k + 1]; a++) {
-        if (t.aKind[a] !== READ) this.target(k, a)[this.slot(a)] = t.aNew[a];
-      }
+      for (let a = t.accStart[k]; a < t.accStart[k + 1]; a++) this.apply(k, a, 1);
     }
     while (this.cursor > s) {
       const k = this.cursor--;
-      for (let a = t.accStart[k + 1] - 1; a >= t.accStart[k]; a--) {
-        if (t.aKind[a] === READ) continue;
-        const old = t.aOld[a];
-        this.target(k, a)[this.slot(a)] = t.aBuf[a] < 0 && isGarbage(old) ? NaN : old;
-      }
+      // Repeated writes to one address must be undone in reverse lane order.
+      for (let a = t.accStart[k + 1] - 1; a >= t.accStart[k]; a--) this.apply(k, a, -1);
     }
   }
 
-  private target(step: number, a: number): Float64Array {
-    const buf = this.trace.aBuf[a];
-    return buf >= 0 ? this.global[buf] : this.shared[this.blockOfStep(step)];
+  private apply(step: number, a: number, direction: 1 | -1): void {
+    const t = this.trace;
+    if (t.aKind[a] === READ) return;
+    const buf = t.aBuf[a];
+    const idx = t.aIdx[a];
+    const value = direction === 1 ? t.aNew[a] : t.aOld[a];
+    if (buf >= 0) {
+      this.global[buf][idx] = value;
+    } else {
+      const block = this.blockOfStep(step);
+      const word = this.kernel.shared[-buf - 1].offset + idx;
+      this.shared[block][word] = value;
+      this.sharedWrites[block][word] += direction;
+    }
   }
 
-  private slot(a: number): number {
-    const buf = this.trace.aBuf[a];
-    const idx = this.trace.aIdx[a];
-    return buf >= 0 ? idx : this.kernel.shared[-buf - 1].offset + idx;
+  /** Both NaN and the simulator's initial integer pattern can be written deliberately. */
+  sharedAt(block: number, word: number): number | undefined {
+    return this.sharedWrites[block][word] ? this.shared[block][word] : undefined;
   }
 
   accesses(s: number): Access[] {

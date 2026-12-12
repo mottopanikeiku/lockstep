@@ -1,6 +1,7 @@
 import type { BinFn, CvtFn, MathFn, UnFn } from './ir';
 
 export class DivideByZero extends Error {}
+export class InvalidShift extends Error {}
 
 const f = Math.fround;
 
@@ -17,7 +18,7 @@ function fmax(a: number, b: number): number {
   return Math.max(a, b);
 }
 
-/** 32-bit int and float semantics, as nvcc would compile them. Ints are held as signed 32-bit values either way. */
+/** Keep integer bits in signed 32-bit storage; the operation determines how to interpret them. */
 export function binOp(fn: BinFn, float: boolean, a: number, b: number, unsigned = false): number {
   if (float) {
     switch (fn) {
@@ -36,6 +37,9 @@ export function binOp(fn: BinFn, float: boolean, a: number, b: number, unsigned 
       default: throw new Error(`float ${fn}`);
     }
   }
+  if ((fn === 'shl' || fn === 'shr') && (b >>> 0) >= 32) {
+    throw new InvalidShift('shift count must be between 0 and 31');
+  }
   if (unsigned) {
     const ua = a >>> 0;
     const ub = b >>> 0;
@@ -46,7 +50,7 @@ export function binOp(fn: BinFn, float: boolean, a: number, b: number, unsigned 
       case 'rem':
         if (ub === 0) throw new DivideByZero();
         return ua % ub | 0;
-      case 'shr': return a >>> (b & 31) | 0;
+      case 'shr': return (a >>> b) | 0;
       case 'min': return Math.min(ua, ub) | 0;
       case 'max': return Math.max(ua, ub) | 0;
       case 'lt': return ua < ub ? 1 : 0;
@@ -68,8 +72,8 @@ export function binOp(fn: BinFn, float: boolean, a: number, b: number, unsigned 
     case 'and': return a & b;
     case 'or': return a | b;
     case 'xor': return a ^ b;
-    case 'shl': return a << (b & 31);
-    case 'shr': return a >> (b & 31);
+    case 'shl': return a << b;
+    case 'shr': return a >> b;
     case 'min': return Math.min(a, b);
     case 'max': return Math.max(a, b);
     case 'lt': return a < b ? 1 : 0;
@@ -81,9 +85,23 @@ export function binOp(fn: BinFn, float: boolean, a: number, b: number, unsigned 
   }
 }
 
-/** a*b + c with a single rounding, like FFMA/IMAD. */
+/** A binary32 product fits exactly in binary64, but adding c can round onto a binary32 midpoint. */
 export function madOp(float: boolean, a: number, b: number, c: number): number {
-  return float ? f(a * b + c) : (Math.imul(a, b) + c) | 0;
+  if (!float) return (Math.imul(a, b) + c) | 0;
+  const p = a * b;
+  const sum = p + c;
+  const rounded = f(sum);
+  if (rounded === sum) return rounded;
+
+  // FastTwoSum recovers the lost tail. Only a tail pointing away from the
+  // rounded result can break a tie. Reflect across sum to test for a midpoint.
+  const tail = Math.abs(p) >= Math.abs(c) ? (p - sum) + c : (c - sum) + p;
+  if ((tail > 0 && rounded < sum) || (tail < 0 && rounded > sum)) {
+    // At the overflow boundary the next significand would represent ±2^128.
+    const other = 2 * sum - (Number.isFinite(rounded) ? rounded : Math.sign(sum) * 2 ** 128);
+    if (f(other) === other) return other;
+  }
+  return rounded;
 }
 
 export function unOp(fn: UnFn, float: boolean, a: number): number {

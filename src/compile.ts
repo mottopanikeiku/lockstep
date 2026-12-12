@@ -14,7 +14,7 @@ export function compile(src: string): CompileResult {
     const lexed = lex(src);
     warnings.push(...lexed.warnings);
     const program = new Parser(lexed.tokens).parseProgram();
-    return { ok: true, kernel: lowerProgram(program, src, warnings), warnings };
+    return { ok: true, kernel: lowerProgram(program, lexed.lines, warnings), warnings };
   } catch (err) {
     if (err instanceof CompileError) {
       return { ok: false, error: { severity: 'error', message: err.message, line: err.line, col: err.col }, warnings };

@@ -21,6 +21,8 @@ export interface OutputCheck {
   actual: Float64Array;
   /** Indices that differ beyond the tolerance. */
   wrong: number[];
+  /** A row can fail normalization even when every element passes. */
+  rowError?: string;
 }
 
 export interface Attempt {
@@ -48,15 +50,17 @@ function checkSignature(level: Level, k: KernelIR): string | undefined {
     want.length === got.length &&
     want.every((p, i) => {
       const g = got[i];
-      return p.kind === 'scalar' ? g.kind === 'scalar' && g.type === p.type : g.kind === 'buffer' && g.type === p.type;
+      if (g.type !== p.type) return false;
+      if (p.kind === 'scalar') return g.kind === 'scalar';
+      return g.kind === 'buffer' && (p.output || g.isConst);
     });
   return ok ? undefined : `this level's kernel takes (${signature(level)})`;
 }
 
-function close(a: number, b: number, tol: number): boolean {
+function close(a: number, b: number, tol: Level['tolerance']): boolean {
   if (a === b) return true;
-  if (Number.isNaN(a) || Number.isNaN(b)) return false;
-  return Math.abs(a - b) <= tol * Math.max(1, Math.abs(b));
+  if (!tol) return false;
+  return Math.abs(a - b) <= Math.max(tol.absolute, tol.relative * Math.abs(b));
 }
 
 /** Compile and run a player's kernel on a level, and check the outputs. */
@@ -71,44 +75,82 @@ export function attempt(level: Level, src: string, opts: { trace?: boolean } = {
   const sigError = checkSignature(level, k);
   if (sigError) return { ...base, problem: { kind: 'signature', message: sigError, line: 1, col: 1 } };
 
-  const args: Arg[] = level.params.map((p) => inputs[p.name]);
-  const sim = simulate(k, level.launch, args, { trace: opts.trace });
-  const warnings = [...compiled.warnings, ...sim.notes];
+  // Keep diagnostics from both launches, independently of which trace we show.
+  const warnings = [...compiled.warnings];
+  const run = (values: Inputs, label?: string) => {
+    const args: Arg[] = level.params.map((p) => values[p.name]);
+    const sim = simulate(k, level.launch, args, { trace: opts.trace });
+    for (const note of sim.notes) {
+      warnings.push(label ? { ...note, message: `${label}: ${note.message}` } : note);
+    }
+    const checked = checkResult(level, k, values, sim);
+    return { compiled, inputs: values, sim, warnings, solved: !checked.problem, ...checked };
+  };
+
+  const primary = run(inputs, level.checkData ? 'First input' : undefined);
+  if (primary.problem) return primary;
+  if (level.checkData) {
+    const other = run(makeInputs(level, level.checkData), 'Second input');
+    if (other.problem) {
+      // Replay the counterexample, including its own memory, steps and any fault.
+      other.problem.message = `Second input (shown in Memory): ${other.problem.message}`;
+      return other;
+    }
+  }
+  const { cycles, globalSectors } = primary.sim.metrics;
+  return { ...primary, score: { cycles, sectors: globalSectors, lines: k.lines } };
+}
+
+function checkResult(level: Level, k: KernelIR, inputs: Inputs, sim: SimResult): Pick<Attempt, 'outputs' | 'problem'> {
+  const outputs: OutputCheck[] = [];
   if (sim.fault) {
-    const f = sim.fault;
-    return { ...base, sim, warnings, problem: { kind: f.kind, message: f.message, line: f.line, col: f.col, step: f.step } };
+    const { kind, message, line, col, step } = sim.fault;
+    return { outputs, problem: { kind, message, line, col, step } };
   }
   const expected = level.expected(inputs);
-  const tol = level.tolerance ?? 0;
-  const outputs: OutputCheck[] = [];
+  const tol = level.tolerance;
   level.params.forEach((p, i) => {
     if (p.kind !== 'array' || !p.output) return;
     const param = k.params[i];
     if (param.kind !== 'buffer') return;
     const actual = sim.buffers[param.buf];
-    const exp = Float64Array.from(expected[p.name]);
+    const values = expected[p.name];
+    const exp = values instanceof Float64Array ? values : Float64Array.from(values);
     const wrong: number[] = [];
     for (let j = 0; j < exp.length; j++) if (!close(actual[j], exp[j], tol)) wrong.push(j);
-    outputs.push({ name: p.name, expected: exp, actual, wrong });
+    const output: OutputCheck = { name: p.name, expected: exp, actual, wrong };
+    if (!wrong.length && tol?.rowSum !== undefined) {
+      const [rows, cols] = p.shape;
+      for (let r = 0; r < rows; r++) {
+        let sum = 0;
+        for (let c = 0; c < cols; c++) sum += actual[r * cols + c];
+        if (Math.abs(sum - 1) > tol.rowSum) {
+          output.rowError = `row ${r} sums to ${Number(sum.toPrecision(9))}, expected 1 within ${tol.rowSum}`;
+          break;
+        }
+      }
+    }
+    outputs.push(output);
   });
-  const firstWrong = outputs.find((o) => o.wrong.length);
-  if (firstWrong) {
-    const j = firstWrong.wrong[0];
-    const n = outputs.reduce((s, o) => s + o.wrong.length, 0);
-    const message =
-      `${firstWrong.name}[${j}] should be ${fmt(firstWrong.expected[j])} but is ${fmt(firstWrong.actual[j])}` +
-      (n > 1 ? ` (${n} wrong values)` : '');
-    const line = lastStoreLine(k, bufferOf(level, k, firstWrong.name));
-    return { ...base, sim, warnings, outputs, problem: { kind: 'wrong', message, line, col: 1 } };
+  const first = outputs.find((o) => o.wrong.length || o.rowError);
+  if (!first) return { outputs };
+  const n = outputs.reduce((s, o) => s + o.wrong.length, 0);
+  const message = first.rowError
+    ? `${first.name} ${first.rowError}`
+    : mismatch(first, first.wrong[0]) + (n > 1 ? ` (${n} wrong values)` : '');
+  const line = lastStoreLine(k, bufferOf(level, k, first.name));
+  return { outputs, problem: { kind: 'wrong', message, line, col: 1 } };
+}
+
+export function mismatch(o: OutputCheck, i: number): string {
+  let expected = fmt(o.expected[i]);
+  let actual = fmt(o.actual[i]);
+  if (expected === actual) {
+    // Nine significant digits distinguish adjacent float32 values.
+    expected = String(Number(o.expected[i].toPrecision(9)));
+    actual = String(Number(o.actual[i].toPrecision(9)));
   }
-  return {
-    ...base,
-    sim,
-    warnings,
-    outputs,
-    solved: true,
-    score: { cycles: sim.metrics.cycles, sectors: sim.metrics.globalSectors, lines: k.lines },
-  };
+  return `${o.name}[${i}] should be ${expected} but is ${actual}`;
 }
 
 function bufferOf(level: Level, k: KernelIR, name: string): number {

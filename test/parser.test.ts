@@ -21,6 +21,24 @@ describe('lexer', () => {
     expect(toks[4].value).toBeCloseTo(0.001);
   });
 
+  it.each([
+    ['4294967295', /wider signed type/],
+    ['0x100000000u', /does not fit in 32 bits/],
+    ['0xffffffffUL', /long integer literals/],
+    ['1uu', /invalid suffix/],
+    ['08', /octal/],
+  ] as const)('rejects %s rather than silently changing its type or value', (literal, message) => {
+    expect(errorOf(`__global__ void k() { __syncwarp(${literal}); }`).message).toMatch(message);
+  });
+
+  it.each(['__syncwarp(-1.0f)', '__shfl_sync(-1.0f, 7, 0)'])('rejects floating masks in %s', (call) => {
+    expect(errorOf(`__global__ void k() { ${call}; }`).message).toContain('warp masks must be integers');
+  });
+
+  it('rejects a shift by the word size instead of treating it as a full mask', () => {
+    expect(errorOf('__global__ void k() { __syncwarp(~0u >> 32); }').message).toContain('shift count');
+  });
+
   it('warns about double literals', () => {
     const r = compile('__global__ void k(float* a) { a[0] = a[0] * 2.0; }');
     expect(r.warnings).toHaveLength(1);

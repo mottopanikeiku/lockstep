@@ -32,15 +32,17 @@ export class Timeline {
       if (this.dragging) this.seekTo(e);
       this.hover(e);
     });
-    canvas.addEventListener('pointerup', () => (this.dragging = false));
+    canvas.addEventListener('lostpointercapture', () => (this.dragging = false));
     canvas.addEventListener('pointerleave', () => this.tooltip.hide());
     canvas.addEventListener('keydown', (e) => {
-      if (!this.replay) return;
+      if (!this.replay || e.altKey) return;
       const n = this.replay.trace.steps;
       const big = Math.max(1, Math.round(n / 20));
       const moves: Record<string, number> = {
         ArrowRight: e.shiftKey ? 10 : 1,
         ArrowLeft: e.shiftKey ? -10 : -1,
+        ArrowUp: 1,
+        ArrowDown: -1,
         PageDown: big,
         PageUp: -big,
         Home: -n,
@@ -56,10 +58,15 @@ export class Timeline {
     this.replay = replay;
     this.faultStep = faultStep;
     this.width = 0;
+    this.canvas.tabIndex = replay ? 0 : -1;
+    this.canvas.setAttribute('aria-disabled', String(!replay));
+    this.canvas.setAttribute('aria-valuemax', String(replay?.trace.steps ?? 1));
+    this.canvas.setAttribute('aria-valuenow', '1');
   }
 
   setStep(step: number): void {
     this.step = step;
+    this.canvas.setAttribute('aria-valuenow', String(step + 1));
     this.render();
   }
 
@@ -224,8 +231,10 @@ export class Timeline {
   private stepAt(e: PointerEvent): number {
     const r = this.replay!;
     const rect = this.canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left - LEFT;
-    return Math.max(0, Math.min(r.trace.steps - 1, Math.round((x / this.width) * r.trace.steps)));
+    const x = Math.floor(e.clientX - rect.left - LEFT);
+    // Invert floor(step * width / steps) used to paint the start of each cell.
+    const step = Math.ceil(((x + 1) * r.trace.steps) / this.width) - 1;
+    return Math.max(0, Math.min(r.trace.steps - 1, step));
   }
 
   private seekTo(e: PointerEvent): void {
@@ -242,6 +251,6 @@ export class Timeline {
       return;
     }
     const block = Math.floor(row / r.warpsPerBlock);
-    this.tooltip.show(`block ${block} · warp ${row % r.warpsPerBlock} · step ${this.stepAt(e).toLocaleString('en-US')}`, e.clientX, e.clientY);
+    this.tooltip.show(`block ${block} · warp ${row % r.warpsPerBlock} · step ${(this.stepAt(e) + 1).toLocaleString('en-US')}`, e.clientX, e.clientY);
   }
 }

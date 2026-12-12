@@ -1,5 +1,5 @@
 import type { Instr, KernelIR, SharedArray } from '../ir/ir';
-import { binOp, cvtOp, DivideByZero, madOp, mathOp, unOp } from '../ir/ops';
+import { binOp, cvtOp, DivideByZero, InvalidShift, madOp, mathOp, unOp } from '../ir/ops';
 import type { Diagnostic } from '../lang/diagnostics';
 import { BANKS, COST, SECTOR_BYTES } from './cost';
 import { ATOMIC, READ, Trace, WRITE } from './trace';
@@ -97,6 +97,8 @@ interface Warp {
   id: number;
   index: number;
   regs: Float64Array;
+  /** One mask per register: only lanes that have written it may read it. */
+  initialized: Int32Array;
   stack: StackEntry[];
   /** Lanes that exist (a partial last warp has fewer). */
   exists: number;
@@ -143,41 +145,30 @@ export function laneList(mask: number): string {
   return parts.join(', ');
 }
 
-/** Per-word record of the last write and up to two reads, for the race detector. */
-class Shadow {
-  wT: Int32Array;
-  wE: Int32Array;
-  wS: Int32Array;
-  /** Instruction of the last write. */
-  wPc: Int32Array;
-  wAtomic: Uint8Array;
-  rT: Int32Array;
-  rE: Int32Array;
-  rS: Int32Array;
-  rPc: Int32Array;
+type MemoryInstr = Extract<Instr, { op: 'ld' | 'st' | 'atom' }>;
 
-  constructor(n: number) {
-    this.wT = new Int32Array(n).fill(-1);
-    this.wE = new Int32Array(n);
-    this.wS = new Int32Array(n);
-    this.wPc = new Int32Array(n);
-    this.wAtomic = new Uint8Array(n);
-    this.rT = new Int32Array(2 * n).fill(-1);
-    this.rE = new Int32Array(2 * n);
-    this.rS = new Int32Array(2 * n);
-    this.rPc = new Int32Array(2 * n);
+/**
+ * Per word: two representative loads, the last plain store, then (only in
+ * buffers with atomics) two representative atomic updates. Loads and atomics
+ * each conflict with the other group, but not with their own group.
+ */
+class Shadow {
+  readonly thread: Int32Array;
+  readonly epoch: Int32Array;
+  readonly sync: Int32Array;
+  readonly pc: Int32Array;
+
+  constructor(words: number, readonly stride: 3 | 5) {
+    const slots = stride * words;
+    this.thread = new Int32Array(slots).fill(-1);
+    this.epoch = new Int32Array(slots);
+    this.sync = new Int32Array(slots);
+    this.pc = new Int32Array(slots);
   }
 
   reset(): void {
-    this.wT.fill(-1);
-    this.rT.fill(-1);
+    this.thread.fill(-1);
   }
-}
-
-interface Hazard {
-  kind: 'write' | 'read' | 'atomic';
-  thread: number;
-  pc: number;
 }
 
 export class Machine {
@@ -218,7 +209,6 @@ export class Machine {
   private readonly notes: Diagnostic[] = [];
   private readonly notedLines = new Set<number>();
   private races = 0;
-  private firstRace?: string;
   private steps = 0;
   private block = 0;
   private blockEpoch = 0;
@@ -254,19 +244,23 @@ export class Machine {
       if (p.kind !== 'buffer') return;
       const a = args[i];
       if (typeof a === 'number') throw new Error(`argument ${p.name} must be an array`);
-      this.buffers[p.buf] = Float64Array.from(a);
+      this.buffers[p.buf] = p.type === 'float' ? Float64Array.from(a, Math.fround) : Float64Array.from(a);
       this.bufferNames[p.buf] = p.name;
       this.bufferInt[p.buf] = p.type === 'int';
     });
     this.shared = k.shared;
     this.sharedMem = new Float64Array(k.sharedWords);
     this.sharedInit = new Uint8Array(k.sharedWords);
-    this.globalShadow = this.buffers.map((b) => new Shadow(b.length));
-    this.sharedShadow = new Shadow(k.sharedWords);
     this.trace = opts.trace ? new Trace() : undefined;
     this.maxSteps = opts.maxSteps ?? 2_000_000;
     let maxLine = 0;
-    for (const ins of this.code) maxLine = Math.max(maxLine, ins.line);
+    let atomicBuffers: Set<number> | undefined;
+    for (const ins of this.code) {
+      maxLine = Math.max(maxLine, ins.line);
+      if (ins.op === 'atom') (atomicBuffers ??= new Set()).add(ins.space === 'shared' ? -1 : ins.buf);
+    }
+    this.globalShadow = this.buffers.map((b, i) => new Shadow(b.length, atomicBuffers?.has(i) ? 5 : 3));
+    this.sharedShadow = new Shadow(k.sharedWords, atomicBuffers?.has(-1) ? 5 : 3);
     this.lineCycles = new Float64Array(maxLine + 2);
     const isConst = new Uint8Array(k.numRegs);
     for (const c of k.consts) isConst[c.reg] = 1;
@@ -299,12 +293,9 @@ export class Machine {
         fault = { kind: err.kind, message: err.message, line: ins?.line ?? 0, col: ins?.col ?? 0, step: this.step };
       }
     }
-    if (!fault && this.firstRace) {
-      fault = this.raceFault;
-    }
     return {
       buffers: this.buffers,
-      fault,
+      fault: fault ?? this.raceFault,
       races: this.races,
       metrics: this.metrics,
       lineCycles: this.lineCycles,
@@ -341,7 +332,11 @@ export class Machine {
   }
 
   private makeWarp(index: number): Warp {
+    const id = this.block * this.warpsPerBlock + index;
     const regs = new Float64Array(this.k.numRegs * 32);
+    const initialized = new Int32Array(this.k.numRegs);
+    // Don't present unwritten slots as zero in a snapshot. NaN itself is a valid value.
+    if (this.opts.inspect?.warp === id) regs.fill(NaN);
     let exists = 0;
     for (let l = 0; l < 32; l++) {
       const tid = index * 32 + l;
@@ -366,18 +361,24 @@ export class Machine {
         regs[s.reg * 32 + l] = v;
       }
     }
-    for (const c of this.k.consts) regs.fill(c.value, c.reg * 32, c.reg * 32 + 32);
+    for (const s of this.k.specials) initialized[s.reg] = exists;
+    for (const c of this.k.consts) {
+      regs.fill(c.value, c.reg * 32, c.reg * 32 + 32);
+      initialized[c.reg] = exists;
+    }
     this.k.params.forEach((p, i) => {
       if (p.kind === 'scalar') {
         const a = this.args[i] as number;
         const v = p.type === 'float' ? Math.fround(a) : p.type === 'bool' ? (a ? 1 : 0) : a | 0;
         regs.fill(v, p.reg * 32, p.reg * 32 + 32);
+        initialized[p.reg] = exists;
       }
     });
     return {
-      id: this.block * this.warpsPerBlock + index,
+      id,
       index,
       regs,
+      initialized,
       stack: [{ pc: 0, rpc: -1, mask: exists }],
       exists,
       live: exists,
@@ -446,14 +447,18 @@ export class Machine {
           `CUDA requires every thread to reach the barrier, which fails when it sits inside an if or a loop that not every thread runs.`,
       );
     }
-    const lines = new Map<number, number[]>();
-    for (const w of waiting) {
-      const l = this.code[w.barPc].line;
-      if (!lines.has(l)) lines.set(l, []);
-      lines.get(l)!.push(w.index);
-    }
-    if (lines.size > 1) {
-      const where = [...lines].map(([l, ws]) => `warp${ws.length > 1 ? 's' : ''} ${ws.join(', ')} on line ${l}`);
+    if (waiting.some((w) => w.barPc !== first.barPc)) {
+      const calls = new Map<number, number[]>();
+      for (const w of waiting) {
+        const group = calls.get(w.barPc);
+        if (group) group.push(w.index);
+        else calls.set(w.barPc, [w.index]);
+      }
+      const where = [...calls].map(([pc, ws]) => {
+        const { line, col } = this.code[pc];
+        const sameLine = waiting.some((w) => w.barPc !== pc && this.code[w.barPc].line === line);
+        return `warp${ws.length > 1 ? 's' : ''} ${ws.join(', ')} on line ${line}${sameLine ? `, column ${col}` : ''}`;
+      });
       throw new Fail(
         'deadlock',
         `the warps of this block wait at different __syncthreads() calls (${where.join(', ')}), ` +
@@ -477,32 +482,70 @@ export class Machine {
     this.blockEpoch++;
   }
 
+  /** Validate every active lane before the instruction can write any results. */
+  private readBase(w: Warp, reg: number, mask: number): number {
+    const missing = mask & ~w.initialized[reg];
+    if (missing) {
+      const local = this.k.vars.find((v) => v.reg === reg);
+      const name = local ? `local '${local.name}'` : `register ${reg}`;
+      const lanes = `${popcount(missing) === 1 ? 'lane' : 'lanes'} ${laneList(missing)}`;
+      throw new Fail(
+        'runtime',
+        `read of uninitialized ${name} by ${lanes} of warp ${w.index} in block ${this.block}. ` +
+          `Assign it on every path that reaches this line.`,
+      );
+    }
+    return reg * 32;
+  }
+
   private stepWarp(w: Warp): void {
+    const stack = w.stack;
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      if (top.mask === 0 || top.pc === top.rpc) {
+        stack.pop();
+        continue;
+      }
+      // Process lifetime changes under the current mask, before scheduling an instruction.
+      // A failed check takes the normal fault path so its line and lanes are replayable.
+      const ins = this.code[top.pc];
+      if (ins.op === 'clear') {
+        w.initialized[ins.reg] &= ~top.mask;
+        if (this.opts.inspect?.warp === w.id) {
+          for (let l = 0; l < 32; l++) if ((top.mask >>> l) & 1) w.regs[ins.reg * 32 + l] = NaN;
+        }
+      } else if (ins.op !== 'check' || (top.mask & ~w.initialized[ins.reg])) {
+        return this.issue(w, top, ins);
+      }
+      top.pc++;
+    }
+    w.state = DONE;
+  }
+
+  private issue(w: Warp, top: StackEntry, ins: Instr): void {
     if (++this.steps > this.maxSteps) {
       throw new Fail('timeout', `the kernel ran for more than ${this.maxSteps.toLocaleString('en-US')} warp instructions, which usually means a loop that never ends`);
     }
     const stack = w.stack;
-    const top = stack[stack.length - 1];
     const pc = top.pc;
     const m = top.mask;
-    const ins = this.code[pc];
     this.pc = pc;
     const tr = this.trace;
     const s = tr ? tr.beginStep(w.id, pc, m, stack.length) : this.steps - 1;
     this.step = s;
     const R = w.regs;
-    let cost = this.baseCost[pc];
-    if (cost > COST.issue) {
-      if (ins.op === 'shfl') this.metrics.shuffleCycles += cost - COST.issue;
-      else this.metrics.specialCycles += cost - COST.issue;
-    }
+    const baseCost = this.baseCost[pc];
+    let cost = baseCost;
     let units = 0;
     top.pc = pc + 1;
     try {
       switch (ins.op) {
+        case 'check':
+          this.readBase(w, ins.reg, m);
+          break;
         case 'mov': {
           const d = ins.dst * 32;
-          const a = ins.a * 32;
+          const a = this.readBase(w, ins.a, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = R[a + l];
           break;
         }
@@ -510,34 +553,34 @@ export class Machine {
           const { fn, float } = ins;
           const uns = ins.unsigned === true;
           const d = ins.dst * 32;
-          const a = ins.a * 32;
-          const b = ins.b * 32;
+          const a = this.readBase(w, ins.a, m);
+          const b = this.readBase(w, ins.b, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = binOp(fn, float, R[a + l], R[b + l], uns);
           break;
         }
         case 'mad': {
           const d = ins.dst * 32;
-          const a = ins.a * 32;
-          const b = ins.b * 32;
-          const c = ins.c * 32;
+          const a = this.readBase(w, ins.a, m);
+          const b = this.readBase(w, ins.b, m);
+          const c = this.readBase(w, ins.c, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = madOp(ins.float, R[a + l], R[b + l], R[c + l]);
           break;
         }
         case 'un': {
           const d = ins.dst * 32;
-          const a = ins.a * 32;
+          const a = this.readBase(w, ins.a, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = unOp(ins.fn, ins.float, R[a + l]);
           break;
         }
         case 'cvt': {
           const d = ins.dst * 32;
-          const a = ins.a * 32;
+          const a = this.readBase(w, ins.a, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = cvtOp(ins.fn, R[a + l]);
           break;
         }
         case 'math': {
           const d = ins.dst * 32;
-          const a = ins.a * 32;
+          const a = this.readBase(w, ins.a, m);
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[d + l] = mathOp(ins.fn, R[a + l]);
           break;
         }
@@ -555,7 +598,10 @@ export class Machine {
           }
           break;
         case 'shfl':
-          this.shuffle(w, ins, m);
+        case 'syncwarp':
+          this.requireFullWarp(w, ins, m);
+          if (ins.op === 'shfl') this.shuffle(w, ins, m);
+          else w.sync++;
           break;
         case 'bar':
           if (m !== w.live) this.divergedAt(w, m, '__syncthreads()');
@@ -563,15 +609,11 @@ export class Machine {
           w.barPc = pc;
           w.barStep = s;
           break;
-        case 'syncwarp':
-          if (m !== w.live) this.divergedAt(w, m, '__syncwarp()');
-          w.sync++;
-          break;
         case 'br':
           top.pc = ins.target;
           break;
         case 'cbr': {
-          const c = ins.cond * 32;
+          const c = this.readBase(w, ins.cond, m);
           let t = 0;
           for (let l = 0; l < 32; l++) if ((m >>> l) & 1 && R[c + l] !== 0) t |= 1 << l;
           const f = m & ~t;
@@ -598,10 +640,18 @@ export class Machine {
           break;
       }
     } catch (err) {
+      // Keep the faulting step for replay without advancing the warp's clock.
+      tr?.endStep(s, 0, w.clock, 0);
       if (err instanceof DivideByZero) {
         throw new Fail('runtime', 'integer division by zero');
       }
+      if (err instanceof InvalidShift) throw new Fail('runtime', err.message);
       throw err;
+    }
+    if ('dst' in ins) w.initialized[ins.dst] |= m;
+    if (baseCost > COST.issue) {
+      if (ins.op === 'shfl') this.metrics.shuffleCycles += baseCost - COST.issue;
+      else this.metrics.specialCycles += baseCost - COST.issue;
     }
     this.metrics.issued++;
     this.metrics.activeLanes += popcount(m);
@@ -609,13 +659,6 @@ export class Machine {
     w.clock += cost;
     this.lineCycles[ins.line] += cost;
     tr?.endStep(s, cost, w.clock, units);
-    // Reconverge: pop entries that reached their join point or ran out of lanes.
-    while (stack.length) {
-      const t = stack[stack.length - 1];
-      if (t.mask !== 0 && t.pc !== t.rpc) break;
-      stack.pop();
-    }
-    if (stack.length === 0) w.state = DONE;
     if (this.opts.inspect?.step === s) throw new Stop();
   }
 
@@ -632,22 +675,21 @@ export class Machine {
     const rule =
       what === '__syncthreads()'
         ? 'CUDA requires every thread of the block to reach the same __syncthreads(), so move it out of the branch.'
-        : what === '__syncwarp()'
-          ? 'Every lane of the warp has to reach the same __syncwarp(), so move it out of the branch.'
-          : `Every lane named in the mask has to make the same ${what} call, so move it out of the branch or leave those lanes out of the mask.`;
+        : `This simulator requires every lane of the warp to reach the same ${what} call, so move it out of the branch.`;
     throw new Fail(
       'deadlock',
       `${what} on line ${this.code[this.pc].line} was reached by lanes ${laneList(m)} of warp ${w.index} while lanes ${laneList(others)} took another branch${where}. ${rule}`,
     );
   }
 
-  private globalAccess(w: Warp, ins: Extract<Instr, { op: 'ld' | 'st' | 'atom' }>, m: number): { sectors: number; cycles: number } {
+  private globalAccess(w: Warp, ins: MemoryInstr, m: number): { sectors: number; cycles: number } {
     const R = w.regs;
     const buf = this.buffers[ins.buf];
     const name = this.bufferNames[ins.buf];
     const isInt = this.bufferInt[ins.buf];
     const shadow = this.globalShadow[ins.buf];
-    const idxBase = ins.idx * 32;
+    const idxBase = this.readBase(w, ins.idx, m);
+    const valBase = ins.op === 'ld' ? 0 : this.readBase(w, ins.val, m);
     const tr = this.trace;
     const kind = ins.op === 'ld' ? READ : ins.op === 'st' ? WRITE : ATOMIC;
     let nsect = 0;
@@ -687,17 +729,16 @@ export class Machine {
         if (dup) collisions++;
         else addrs[naddr++] = idx;
       }
-      const gt = this.block * this.threads + w.index * 32 + l;
-      this.checkRace(shadow, idx, gt, w, kind, () => `${name}[${idx}]`);
+      this.checkRace(shadow, idx, w, l, ins);
       const old = buf[idx];
       if (ins.op === 'ld') {
         R[ins.dst * 32 + l] = old;
         tr?.access(l, ins.buf, idx, READ, old, old);
       } else if (ins.op === 'st') {
-        buf[idx] = R[ins.val * 32 + l];
+        buf[idx] = R[valBase + l];
         tr?.access(l, ins.buf, idx, WRITE, old, buf[idx]);
       } else {
-        buf[idx] = atomApply(ins.fn, !isInt, old, R[ins.val * 32 + l]);
+        buf[idx] = atomApply(ins.fn, !isInt, old, R[valBase + l]);
         R[ins.dst * 32 + l] = old;
         tr?.access(l, ins.buf, idx, ATOMIC, old, buf[idx]);
       }
@@ -713,11 +754,12 @@ export class Machine {
   }
 
   /** Returns the number of wavefronts the access needs. */
-  private sharedAccess(w: Warp, ins: Extract<Instr, { op: 'ld' | 'st' | 'atom' }>, m: number): number {
+  private sharedAccess(w: Warp, ins: MemoryInstr, m: number): number {
     const R = w.regs;
     const arr = this.shared[ins.buf];
     const mem = this.sharedMem;
-    const idxBase = ins.idx * 32;
+    const idxBase = this.readBase(w, ins.idx, m);
+    const valBase = ins.op === 'ld' ? 0 : this.readBase(w, ins.val, m);
     const tr = this.trace;
     const kind = ins.op === 'ld' ? READ : ins.op === 'st' ? WRITE : ATOMIC;
     const counts = this.bankCount;
@@ -751,8 +793,7 @@ export class Machine {
         counts[bank]++;
         if (counts[bank] > wavefronts) wavefronts = counts[bank];
       }
-      const gt = this.block * this.threads + w.index * 32 + l;
-      this.checkRace(this.sharedShadow, word, gt, w, kind, () => sharedName(arr, idx));
+      this.checkRace(this.sharedShadow, word, w, l, ins);
       const old = mem[word];
       const enc = -(ins.buf + 1);
       if (ins.op === 'ld') {
@@ -760,12 +801,12 @@ export class Machine {
         R[ins.dst * 32 + l] = old;
         tr?.access(l, enc, idx, READ, old, old);
       } else if (ins.op === 'st') {
-        mem[word] = R[ins.val * 32 + l];
+        mem[word] = R[valBase + l];
         this.sharedInit[word] = 1;
         tr?.access(l, enc, idx, WRITE, old, mem[word]);
       } else {
         if (!this.sharedInit[word]) this.noteUninitialized(ins.line, arr, idx);
-        mem[word] = atomApply(ins.fn, arr.type === 'float', old, R[ins.val * 32 + l]);
+        mem[word] = atomApply(ins.fn, arr.type === 'float', old, R[valBase + l]);
         this.sharedInit[word] = 1;
         R[ins.dst * 32 + l] = old;
         tr?.access(l, enc, idx, ATOMIC, old, mem[word]);
@@ -788,80 +829,72 @@ export class Machine {
     });
   }
 
-  private checkRace(sh: Shadow, word: number, gt: number, w: Warp, kind: number, name: () => string): void {
-    const pc = this.pc;
-    const e = this.blockEpoch;
-    const sy = w.sync;
-    const ordered = (pT: number, pE: number, pS: number) => {
-      if (pT === gt) return true;
-      const pb = Math.floor(pT / this.threads);
-      if (pb !== this.block) return false;
-      if (pE < e) return true;
-      return Math.floor((pT % this.threads) / 32) === w.index && pS < sy;
-    };
-    let other: Hazard | undefined;
-    const wT = sh.wT[word];
-    if (wT >= 0 && !ordered(wT, sh.wE[word], sh.wS[word])) {
-      const atomic = sh.wAtomic[word] === 1;
-      if (kind === WRITE || (!atomic && (kind === READ || kind === ATOMIC))) {
-        other = { kind: atomic ? 'atomic' : 'write', thread: wT, pc: sh.wPc[word] };
-      }
-    }
-    if (!other && kind === WRITE) {
-      for (let r = 0; r < 2; r++) {
-        const rt = sh.rT[2 * word + r];
-        if (rt >= 0 && !ordered(rt, sh.rE[2 * word + r], sh.rS[2 * word + r])) {
-          other = { kind: 'read', thread: rt, pc: sh.rPc[2 * word + r] };
-          break;
-        }
-      }
-    }
-    if (other) this.reportRace(other, { kind: kind === READ ? 'read' : kind === WRITE ? 'write' : 'atomic', thread: gt, pc }, name, sh === this.sharedShadow);
-    if (kind === READ) {
-      let slot = -1;
-      for (let r = 0; r < 2; r++) {
-        const rt = sh.rT[2 * word + r];
-        if (rt < 0 || rt === gt || ordered(rt, sh.rE[2 * word + r], sh.rS[2 * word + r])) {
-          slot = r;
-          break;
-        }
-      }
-      if (slot >= 0) {
-        const i = 2 * word + slot;
-        sh.rT[i] = gt;
-        sh.rE[i] = e;
-        sh.rS[i] = sy;
-        sh.rPc[i] = pc;
-      }
-    } else {
-      sh.wT[word] = gt;
-      sh.wE[word] = e;
-      sh.wS[word] = sy;
-      sh.wPc[word] = pc;
-      sh.wAtomic[word] = kind === ATOMIC ? 1 : 0;
-      if (kind === WRITE) {
-        sh.rT[2 * word] = -1;
-        sh.rT[2 * word + 1] = -1;
-      }
-    }
+  /** An empty slot or an access ordered before this lane can safely be replaced. */
+  private ordered(sh: Shadow, slot: number, gt: number, w: Warp): boolean {
+    const prev = sh.thread[slot];
+    if (prev < 0 || prev === gt) return true;
+    const tid = prev - this.block * this.threads;
+    if (tid < 0) return false; // An earlier block, regardless of its barrier count.
+    return sh.epoch[slot] < this.blockEpoch || ((tid >>> 5) === w.index && sh.sync[slot] < w.sync);
   }
 
-  private reportRace(prev: Hazard, cur: Hazard, name: () => string, shared: boolean): void {
+  private readerSlot(sh: Shadow, first: number, gt: number, w: Warp): number {
+    if (this.ordered(sh, first, gt, w)) return first;
+    const base = this.block * this.threads;
+    // A witness in a completed block stays unordered with every future block.
+    if (sh.thread[first] < base) return -1;
+    const second = first + 1;
+    if (this.ordered(sh, second, gt, w)) return second;
+
+    // An access cannot be by both lanes, and a warp barrier orders both.
+    // Keep one witness per warp once two warps touch the word: only a block
+    // barrier can order a subsequent access with both.
+    const warpA = (sh.thread[first] - base) >>> 5;
+    const warpB = (sh.thread[second] - base) >>> 5;
+    return warpA === warpB && warpA !== w.index ? second : -1;
+  }
+
+  private checkRace(sh: Shadow, word: number, w: Warp, lane: number, ins: MemoryInstr): void {
+    const gt = this.block * this.threads + w.index * 32 + lane;
+    const base = sh.stride * word;
+    const writer = base + 2;
+    const first = ins.op === 'ld' ? writer : base;
+    const end = ins.op === 'atom' ? writer + 1 : base + sh.stride;
+    for (let i = first; i < end; i++) {
+      if (!this.ordered(sh, i, gt, w)) {
+        this.reportRace(sh, i, gt, word, ins);
+        break;
+      }
+    }
+
+    let slot = writer;
+    if (ins.op === 'st') {
+      sh.thread[base] = sh.thread[base + 1] = -1;
+      if (sh.stride === 5) sh.thread[writer + 1] = sh.thread[writer + 2] = -1;
+    } else {
+      slot = this.readerSlot(sh, ins.op === 'ld' ? base : writer + 1, gt, w);
+      if (slot < 0) return;
+    }
+    sh.thread[slot] = gt;
+    sh.epoch[slot] = this.blockEpoch;
+    sh.sync[slot] = w.sync;
+    sh.pc[slot] = this.pc;
+  }
+
+  private reportRace(sh: Shadow, slot: number, gt: number, word: number, c: MemoryInstr): void {
     this.races++;
-    if (this.firstRace) return;
-    const verb = (h: Hazard) => (h.kind === 'read' ? 'read' : h.kind === 'write' ? 'wrote' : 'atomically updated');
-    const prevName = this.globalThreadName(prev.thread);
-    const curName = this.globalThreadName(cur.thread);
-    const sameBlock = Math.floor(prev.thread / this.threads) === Math.floor(cur.thread / this.threads);
-    const p = this.code[prev.pc];
-    const c = this.code[cur.pc];
+    if (this.raceFault) return;
+    const verb = (ins: Instr) => (ins.op === 'ld' ? 'read' : ins.op === 'st' ? 'wrote' : 'atomically updated');
+    const prev = sh.thread[slot];
+    const p = this.code[sh.pc[slot]];
+    const sameBlock = Math.floor(prev / this.threads) === this.block;
     const sameLine = p.line === c.line;
-    const writeWrite = sameLine && prev.kind === 'write' && cur.kind === 'write';
+    const writeWrite = sameLine && p.op === 'st' && c.op === 'st';
     // A load and a store through the same index register on one line: `x[k] += v` or `x[k]++`.
-    const inPlace = sameLine && prev.kind !== cur.kind && 'idx' in p && 'idx' in c && p.idx === c.idx;
+    const inPlace = sameLine && p.op !== c.op && 'idx' in p && p.idx === c.idx;
     const hint =
-      prev.kind === 'atomic' || cur.kind === 'atomic'
-        ? 'Mixing atomic and plain accesses to one address is a race, so make them all atomic.'
+      p.op === 'atom' || c.op === 'atom'
+        ? `An atomic update does not order a plain access. Use atomics throughout or separate the accesses with ${sameBlock ? '__syncthreads()' : 'ordered kernel launches'}.`
         : inPlace
           ? 'Both threads update it in place at the same time, so the update has to be an atomic such as atomicAdd.'
           : !sameBlock
@@ -871,38 +904,54 @@ export class Machine {
             : writeWrite
               ? 'Both threads wrote it from the same line, so if each thread should have its own element, check the index math and the bounds, and if they share it, let one thread write it or use an atomic.'
               : 'Put a __syncthreads() between them.';
+    const name = c.space === 'global'
+      ? `${this.bufferNames[c.buf]}[${word}]`
+      : `shared ${sharedName(this.shared[c.buf], word - this.shared[c.buf].offset)}`;
     const message =
-      `race on ${shared ? 'shared ' : ''}${name()}: ${prevName} ${verb(prev)} it on line ${p.line} and ` +
-      `${curName} ${verb(cur)} it on line ${c.line}, with nothing ordering the two. ${hint}`;
-    this.firstRace = message;
+      `race on ${name}: ${this.globalThreadName(prev)} ${verb(p)} it on line ${p.line} and ` +
+      `${this.globalThreadName(gt)} ${verb(c)} it on line ${c.line}, with nothing ordering the two. ${hint}`;
     this.raceFault = { kind: 'race', message, line: c.line, col: c.col, step: this.step };
+  }
+
+  private requireFullWarp(w: Warp, ins: Extract<Instr, { op: 'shfl' | 'syncwarp' }>, m: number): void {
+    const base = this.readBase(w, ins.mask, m);
+    let badLane = -1;
+    for (let l = 0; l < 32; l++) {
+      if (((m >>> l) & 1) && (w.regs[base + l] >>> 0) !== 0xffffffff) {
+        badLane = l;
+        break;
+      }
+    }
+    if (badLane < 0 && m === w.exists) return;
+    const name = ins.op === 'syncwarp' ? '__syncwarp' : `__shfl_${ins.mode === 'idx' ? '' : ins.mode + '_'}sync`;
+    if (badLane >= 0) {
+      const mask = (w.regs[base + badLane] >>> 0).toString(16).padStart(8, '0');
+      throw new Fail(
+        'runtime',
+        `${name}: lane ${badLane} of warp ${w.index} passed mask 0x${mask}. ` +
+          `This simulator only supports full-warp calls. Pass 0xffffffff in every lane and move the call outside divergent branches.`,
+      );
+    }
+    const exited = w.exists & ~w.live;
+    if (exited) {
+      throw new Fail(
+        'deadlock',
+        `${name} names lanes ${laneList(exited)} of warp ${w.index} in its mask, but they already returned. ` +
+          `Move the full-warp call before the return.`,
+      );
+    }
+    this.divergedAt(w, m, name);
   }
 
   private shuffle(w: Warp, ins: Extract<Instr, { op: 'shfl' }>, m: number): void {
     const R = w.regs;
-    let first = 0;
-    while (!((m >>> first) & 1)) first++;
-    const mask = R[ins.mask * 32 + first] | 0;
-    const name = `__shfl_${ins.mode === 'idx' ? '' : ins.mode + '_'}sync`;
-    if ((m & ~mask) !== 0) {
-      throw new Fail('runtime', `lanes ${laneList(m & ~mask)} call ${name} but are not in its mask 0x${(mask >>> 0).toString(16)}`);
-    }
-    const missing = mask & w.exists & ~m;
-    if (missing) {
-      const exited = missing & ~w.live;
-      if (exited) {
-        throw new Fail(
-          'deadlock',
-          `${name} names lanes ${laneList(exited)} in its mask, but they already returned, which CUDA leaves undefined, so a real GPU may hang or return garbage.`,
-        );
-      }
-      this.divergedAt(w, m, name);
-    }
     const tmp = this.shflTmp;
     const width = ins.width;
+    const valBase = this.readBase(w, ins.val, m);
+    const argBase = this.readBase(w, ins.arg, m);
     for (let l = 0; l < 32; l++) {
       if (!((m >>> l) & 1)) continue;
-      const arg = R[ins.arg * 32 + l] | 0;
+      const arg = R[argBase + l] >>> 0;
       const base = l & ~(width - 1);
       let src: number;
       switch (ins.mode) {
@@ -911,8 +960,13 @@ export class Machine {
         case 'down': src = (l & (width - 1)) + arg >= width ? l : l + arg; break;
         case 'xor': src = l ^ arg; if (src >= base + width || src < 0 || src > 31) src = l; break;
       }
-      if (!((w.exists >>> src) & 1)) src = l;
-      tmp[l] = R[ins.val * 32 + src];
+      if (!((w.exists >>> src) & 1)) {
+        throw new Fail(
+          'runtime',
+          `shuffle: lane ${l} of warp ${w.index} requested lane ${src}, but this partial warp has only lanes ${laneList(w.exists)}.`,
+        );
+      }
+      tmp[l] = R[valBase + src];
     }
     for (let l = 0; l < 32; l++) if ((m >>> l) & 1) R[ins.dst * 32 + l] = tmp[l];
   }

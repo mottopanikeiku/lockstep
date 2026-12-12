@@ -245,7 +245,8 @@ export function createEditor(
     view,
     getCode: () => view.state.doc.toString(),
     setCode(code) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: code } });
+      // A loaded document starts its own undo history, not an edit of the previous one.
+      view.setState(EditorState.create({ doc: code, extensions }));
     },
     setLineCycles(cycles) {
       view.dispatch({ effects: setLineCycles.of(cycles) });

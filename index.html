@@ -23,11 +23,12 @@
     <link rel="icon" href="./favicon-32.png" sizes="32x32" type="image/png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <script>
+      let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       try {
-        const saved = JSON.parse(localStorage.getItem('lockstep:v1') || '{}').theme;
-        const dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        const saved = JSON.parse(localStorage.getItem('lockstep:v1') || '{}')?.theme;
+        if (saved === 'dark' || saved === 'light') theme = saved;
       } catch {}
+      document.documentElement.dataset.theme = theme;
     </script>
   </head>
   <body>
@@ -42,6 +43,7 @@
       </a>
       <button id="level-button" class="level-button" aria-haspopup="dialog"></button>
       <nav class="top-actions" aria-label="Tools">
+        <a href="./docs/warp-atlas/warp-atlas.html" target="_blank" rel="noopener" aria-label="Warp atlas (opens in a new tab)"><span>Warp </span>atlas</a>
         <button id="share" class="ghost">Share</button>
         <button id="help-button" class="ghost" aria-label="Keyboard shortcuts and how scoring works">?</button>
         <button id="theme" class="ghost" aria-label="Switch between light and dark">◐</button>
@@ -50,8 +52,8 @@
 
     <main class="layout">
       <section class="left" aria-label="Level and code">
-        <p class="phone-note">Everything here works on a phone, although writing kernels is much easier with a keyboard and a wider screen.</p>
         <article id="brief" class="brief"></article>
+        <div id="storage-warning" class="problem warn" role="status" hidden>Storage unavailable. Progress stays in this tab only. Copy your code before leaving.</div>
         <div class="editor-frame">
           <div class="editor-head">
             <span class="label">kernel.cu</span>
@@ -74,21 +76,43 @@
         <div id="score" class="panel score"></div>
         <div class="panel">
           <h2>Warps over time</h2>
-          <canvas id="timeline" tabindex="0" aria-label="Timeline of warp instructions. Use the arrow keys to step."></canvas>
-          <p id="step-info" class="step-info"></p>
+          <canvas id="timeline" role="slider" aria-label="Warp instruction timeline" aria-valuemin="1" aria-valuenow="1" aria-describedby="step-info"></canvas>
+          <p id="step-info" class="step-info" aria-live="polite" aria-atomic="true"></p>
         </div>
         <div class="panel">
           <h2>Threads <span id="block-label" class="muted"></span></h2>
           <div id="blocks" class="blocks" role="group" aria-label="Blocks"></div>
-          <canvas id="threads" aria-label="Lanes of each warp in the current block. Click a lane to see its variables."></canvas>
+          <canvas id="threads" role="slider" aria-label="Inspect a thread. Left and right change lanes; up and down change warps." aria-valuemin="0" aria-valuenow="0"></canvas>
           <div class="legend">
             <span><i class="sw active"></i>active</span><span><i class="sw masked"></i>masked off by a branch</span>
             <span><i class="sw waiting"></i>other warps</span><span><i class="sw gone"></i>returned</span>
           </div>
-          <div id="lane-info" class="lane-info"></div>
+          <div id="lane-info" class="lane-info" role="status"></div>
         </div>
         <div class="panel">
-          <h2>Memory at this step</h2>
+          <div id="access">
+            <div class="access-head">
+              <h2>Memory at this step</h2>
+              <div class="access-nav" role="group" aria-label="Jump between memory accesses" hidden>
+                <button id="access-prev" aria-label="Previous memory access" title="Previous memory access">← Prev</button>
+                <button id="access-peak" title="Jump to the most expensive memory access"></button>
+                <button id="access-next" aria-label="Next memory access" title="Next memory access">Next →</button>
+              </div>
+            </div>
+            <p class="muted" id="access-note" hidden></p>
+            <div class="access-chart" hidden>
+              <div class="access-caption">
+                <b id="access-cost" class="access-cost"></b>
+                <span>Pick a lane or use ← →</span>
+              </div>
+              <canvas tabindex="0" role="slider" aria-label="Follow an active lane" aria-describedby="access-cost"></canvas>
+              <div class="access-readout">
+                <button id="lane-prev" aria-label="Previous active lane">←</button>
+                <div class="access-detail" role="status"></div>
+                <button id="lane-next" aria-label="Next active lane">→</button>
+              </div>
+            </div>
+          </div>
           <div class="legend">
             <span><i class="sw read"></i>read</span><span><i class="sw write"></i>write</span><span><i class="sw atomic"></i>atomic</span>
             <span><i class="sw sector"></i>rest of a 32-byte sector</span>
@@ -118,16 +142,26 @@
       </p>
       <p>
         A solved level gets three scores: <b>cycles</b> adds up the time of every warp, including memory traffic, bank conflicts
-        and waiting at barriers, <b>sectors</b> counts the 32-byte pieces of global memory moved, and <b>lines</b> counts lines
+        and waiting at barriers, <b>sectors</b> counts the 32-byte regions of global memory touched per instruction, and <b>lines</b> counts lines
         of code. Par is the score of a reference solution, and the numbers come from a small cost model rather than a real GPU,
         which <a href="https://github.com/mottopanikeiku/lockstep/blob/main/docs/cost-model.md">one page in the repository</a>
         describes in full.
+      </p>
+      <p>
+        In <b>Memory</b>, Prev and Next wrap between completed accesses. Peak finds the first one with the highest cycle cost.
+        Pick a lane to follow its path. Global addresses start at byte 0 in each array. Eight 4-byte words fit in a sector.
+        The diagram shows only touched sectors, in order, and collapses the words into one bar when space is tight.
+      </p>
+      <p>
+        Shared paths meet at banks. A double line means the bank needs multiple turns. The busiest bank sets the wavefront count:
+        lanes can share a read of one word, but each atomic takes a turn.
       </p>
       <h3>Keys</h3>
       <dl class="keys">
         <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd> <kbd>Enter</kbd></dt><dd>Run</dd>
         <dt><kbd>Alt</kbd> <kbd>→</kbd> / <kbd>←</kbd></dt><dd>Step forward / back</dd>
         <dt><kbd>→</kbd> <kbd>←</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> <kbd>Home</kbd> <kbd>End</kbd></dt><dd>Move through the timeline when it has focus</dd>
+        <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Inspect lanes in Threads or active lanes in Memory. In Threads, ↑ and ↓ change warps.</dd>
         <dt><kbd>Esc</kbd> then <kbd>Tab</kbd></dt><dd>Leave the editor (Tab indents inside it)</dd>
         <dt><kbd>?</kbd></dt><dd>This help</dd>
       </dl>
